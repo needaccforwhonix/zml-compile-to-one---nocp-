@@ -14,7 +14,7 @@ const std = @import("std");
 const mlir = @import("mlir");
 const nvvm = @import("mlir/dialects/nvvm");
 
-const zml = @import("../../../../zml.zig");
+const zml = @import("zml/core");
 const cute = zml.kernel.cute;
 const B = cute.Builder;
 const V = cute.Value;
@@ -188,6 +188,8 @@ pub const Config = struct {
     routes: i64,
     /// Clamp of both halves of the fused SwiGLU, if any.
     swiglu_limit: ?f32 = null,
+    /// Soft caps of the gate and up halves, which replace the SwiGLU's clamp.
+    capped: ?nvfp4.CappedSwiglu = null,
     /// Multiply rows by their routing weight in this projection's epilogue.
     routing_weights: bool = false,
     /// Ungrouped routing: group `g` is route `g` and holds one live row.
@@ -770,7 +772,7 @@ fn runTmaProducer(
     };
     const buffers = stageBuffersAt(b, tile, storage, state.index);
     var pending = b.openIf(stages.carried[0].eq(false));
-    b.mbarrierWait(buffers.mma_barrier, state.phase, .{ .scope = .cta, .time_limit = 10_000_000, .test_first = false });
+    b.mbarrierWait(buffers.mma_barrier, state.phase, .{ .scope = .cta, .time_limit = 10_000_000 });
     pending.close();
     issueTmaStage(b, tile, k_tiles, partitioned_a_target, partitioned_b_target, buffers, k, tile_m, group, expert, exec_a, exec_b, exec_sfa, exec_sfb);
     const next_count = stages.carried[1].add(1);
@@ -814,7 +816,7 @@ fn runTmaProducer(
         .phase = tiles.results[6],
     };
     inline for (0..tile.stages) |stage| {
-        b.mbarrierWait(barrierAt(b, storage.mma_barriers, tail_state.index), tail_state.phase, .{ .scope = .cta, .time_limit = 10_000_000, .test_first = false });
+        b.mbarrierWait(barrierAt(b, storage.mma_barriers, tail_state.index), tail_state.phase, .{ .scope = .cta, .time_limit = 10_000_000 });
         if (stage + 1 < tile.stages) {
             tail_state = advancePipeline(b, tail_state.index, tail_state.phase, tile.stages);
         }
@@ -1020,7 +1022,7 @@ fn runMmaConsumer(
     };
     const accumulator_stage = accumulator_state.index;
     const accumulator_empty = barrierAt(b, storage.accumulator_empty_barriers, accumulator_stage);
-    b.mbarrierWait(accumulator_empty, accumulator_state.phase, .{ .scope = .cta, .time_limit = 10_000_000, .test_first = false });
+    b.mbarrierWait(accumulator_empty, accumulator_state.phase, .{ .scope = .cta, .time_limit = 10_000_000 });
 
     const persistent_mma: cute.Atom = .{ .inner = tiles.after_carried[7].inner, .kernel = b };
     const initial_mma = b.setMmaAccumulate(persistent_mma, b.constant(.i1, false));
@@ -1033,7 +1035,7 @@ fn runMmaConsumer(
     const k = stages.carried[2];
     const state: PipelinePosition = .{ .index = stages.carried[3], .phase = stages.carried[4] };
     var pending = b.openIf(stages.carried[0].eq(false));
-    b.mbarrierWait(barrierAt(b, storage.load_barriers, state.index), state.phase, .{ .scope = .cta, .time_limit = 10_000_000, .test_first = false });
+    b.mbarrierWait(barrierAt(b, storage.load_barriers, state.index), state.phase, .{ .scope = .cta, .time_limit = 10_000_000 });
     pending.close();
     const accumulator_tmem = accumulatorTmemAt(b, tile, tmem, accumulator_stage);
     const mainloop = staged_mainloop.atStage(b, state.index, accumulator_tmem);
@@ -1103,7 +1105,7 @@ fn runMmaConsumer(
     inline for (0..accumulator_stages - 1) |_| {
         accumulator_tail = advancePipeline(b, accumulator_tail.index, accumulator_tail.phase, accumulator_stages);
     }
-    b.mbarrierWait(barrierAt(b, storage.accumulator_empty_barriers, accumulator_tail.index), accumulator_tail.phase, .{ .scope = .cta, .time_limit = 10_000_000, .test_first = false });
+    b.mbarrierWait(barrierAt(b, storage.accumulator_empty_barriers, accumulator_tail.index), accumulator_tail.phase, .{ .scope = .cta, .time_limit = 10_000_000 });
 }
 
 /// Epilogue operands; which fields are set depends on the `Epilogue`.
@@ -1120,6 +1122,7 @@ const EpilogueOperands = struct {
     direct: bool,
     group_rows: i64 = 0,
     swiglu_limit: ?f32 = null,
+    capped: ?nvfp4.CappedSwiglu = null,
 };
 
 /// Warps 0-3 drain each TMEM accumulator stage into registers, release it to
@@ -1179,7 +1182,7 @@ fn runEpilogue(
     const expert = operands.expert_ids.get(.{group}, .i32);
     const alpha = operands.alpha.get(.{expert}, .f32);
     const act_scale = if (operands.act_scale) |scales| scales.get(.{expert}, .f32) else null;
-    b.mbarrierWait(barrierAt(b, storage.accumulator_full_barriers, stage), accumulator_state.phase, .{ .scope = .cta, .time_limit = 10_000_000, .test_first = false });
+    b.mbarrierWait(barrierAt(b, storage.accumulator_full_barriers, stage), accumulator_state.phase, .{ .scope = .cta, .time_limit = 10_000_000 });
 
     const accumulator_tmem = accumulatorTmemAt(b, tile, tmem, stage);
     const warp_tmem = b.addOffset(
@@ -1276,6 +1279,12 @@ fn storeTileSwiglu(b: *B, comptime tile: Tile, operands: EpilogueOperands, route
         swigluRows(b, tile, operands, routed, tile_m, group, act_scale, columns, comptime @intCast(tile.chunkRows()), true, chunk);
 }
 
+/// `cap * tanh(x / cap)`: tanh(y) = 1 - 2 / (2^(2 y log2 e) + 1).
+fn softcap(b: *B, x: V, cap: f32) V {
+    const exp = b.unaryF32("ex2.approx.ftz.f32", x.mul(2.0 * std.math.log2e / cap));
+    return b.unaryF32("rcp.approx.ftz.f32", exp.add(1.0)).mul(-2.0 * cap).add(cap);
+}
+
 fn swigluRows(b: *B, comptime tile: Tile, operands: EpilogueOperands, routed: RoutedLanes, tile_m: V, group: V, act_scale: V, columns: []const V, comptime live: usize, comptime skip_padding: bool, comptime chunk: usize) void {
     const n = comptime tile.chunkRows();
     const chunk_first: i32 = comptime @intCast(chunk * @as(usize, @intCast(tile.chunkRows())));
@@ -1308,7 +1317,10 @@ fn swigluRows(b: *B, comptime tile: Tile, operands: EpilogueOperands, routed: Ro
             }
             // up * SiLU(gate), exp(-g) = 2^(-g * log2 e).
             const exp_neg = b.unaryF32("ex2.approx.ftz.f32", gate.mul(-std.math.log2e));
-            var result = up_value.mul(gate).mul(b.unaryF32("rcp.approx.ftz.f32", exp_neg.add(1.0)));
+            var result = if (operands.capped) |caps|
+                softcap(b, gate, caps.gate_cap).mul(b.unaryF32("rcp.approx.ftz.f32", exp_neg.add(1.0))).mul(softcap(b, up_value, caps.up_cap))
+            else
+                up_value.mul(gate).mul(b.unaryF32("rcp.approx.ftz.f32", exp_neg.add(1.0)));
             if (routed.weight) |weight| result = result.mul(b.shuffleIdx(weight, c));
             // The NVFP4 quantizer reads BF16 activations.
             result = result.to(.bf16).to(.f32);
@@ -1547,6 +1559,7 @@ fn buildUmmaDevice(b: *B, cfg: Config, comptime tile: Tile, comptime epilogue: E
         .direct = cfg.direct,
         .group_rows = cfg.groupRows(),
         .swiglu_limit = cfg.swiglu_limit,
+        .capped = cfg.capped,
     };
     var operands = shared_operands;
     switch (epilogue) {

@@ -11,8 +11,8 @@ load("@rules_cc//cc:cc_library.bzl", "cc_library")
 
 _ROCM_VERSION = "10.1"
 _ROCM_STRIP_PREFIX = "./opt/rocm/core-" + _ROCM_VERSION
-_PLUGIN_ROCM_URL = "https://mirror.zml.ai/plugins/202611060925.355.1.2ca211fa5fbd/zml-rocm-linux-amd64.tar.zst"
-_PLUGIN_ROCM_SHA256 = "02b86fa3a6599f6aa2b89806b8f6c0b16f11765ec04c94517ec1463a59d92175"
+_PLUGIN_ROCM_URL = "https://mirror.zml.ai/plugins/202611251501.411.1.50448005b284/zml-rocm-linux-amd64.tar.zst"
+_PLUGIN_ROCM_SHA256 = "dcee8e582cde4a4557ec665f5aada5b54ddbe5e0dfde0c5365aa03c11739e16b"
 
 def _rocm_package_name(name):
     return name + _ROCM_VERSION

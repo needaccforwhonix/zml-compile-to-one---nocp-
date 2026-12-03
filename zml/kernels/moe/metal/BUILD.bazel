@@ -1,8 +1,22 @@
-package(default_visibility = ["//zml:__pkg__"])
+load("@rules_zig//zig:defs.bzl", "zig_library", "zig_test")
 
-filegroup(
+zig_library(
     name = "metal",
-    srcs = [
-        "metal.zig",
+    srcs = ["grouped_gemv.zig"],
+    import_name = "zml/kernels/moe/metal",
+    main = "metal.zig",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//stdx",
+        "//zml/core",
+        "//zml/kernels/moe/api",
+        "//zml/kernels/moe/weights",
+        "//zml/nn",
+        "//zml/quantization",
     ],
+)
+
+zig_test(
+    name = "test",
+    deps = [":metal"],
 )

@@ -2,22 +2,25 @@ const std = @import("std");
 
 const stdx = @import("stdx");
 
-const zml = @import("../../zml.zig");
-pub const cute = @import("cute/cute.zig");
-const metal = @import("metal/metal.zig");
-const tpu = @import("mosaic_tpu/mosaic_tpu.zig");
-const stablehlo = @import("stablehlo/stablehlo.zig");
-pub const tcl = @import("tcl/tcl.zig");
-const triton = @import("triton/triton.zig");
+const zml = @import("zml/core");
+pub const AttentionMask = @import("zml/kernels/paged_attention/options").AttentionMask;
+pub const AttentionOptions = @import("zml/kernels/paged_attention/options").AttentionOptions;
+pub const cute = @import("zml/kernels/paged_attention/cute");
+const metal = @import("zml/kernels/paged_attention/metal");
+const tpu = @import("zml/kernels/paged_attention/mosaic_tpu");
+const stablehlo = @import("zml/kernels/paged_attention/stablehlo");
+pub const tcl = @import("zml/kernels/paged_attention/tcl");
+const triton = @import("zml/kernels/paged_attention/triton");
 
 const PagedAttention = @This();
 
 test {
-    _ = tcl;
     std.testing.refAllDecls(Backend);
     std.testing.refAllDecls(Options);
     std.testing.refAllDecls(Parameters);
     std.testing.refAllDecls(KvCache);
+
+    std.testing.refAllDecls(@This());
 }
 
 pub const Backend = enum {
@@ -61,7 +64,7 @@ pub const Options = union(Backend) {
     triton: triton.paged.Options,
     mosaic_tpu: tpu.mosaic_tpu.Options,
     metal: metal.Options,
-    stablehlo: triton.paged.Options,
+    stablehlo: stablehlo.Options,
     tcl: tcl.paged.Options,
 
     const Args = struct {
@@ -120,7 +123,7 @@ pub const Parameters = union(Backend) {
     triton: triton.paged.Parameters,
     mosaic_tpu: tpu.mosaic_tpu.Parameters,
     metal: metal.Parameters,
-    stablehlo: triton.paged.Parameters,
+    stablehlo: stablehlo.Parameters,
     tcl: tcl.paged.Parameters,
 
     pub fn init(options_: Options) Parameters {
@@ -149,41 +152,6 @@ pub const Parameters = union(Backend) {
     pub fn toMemory(self: Parameters, memory: zml.platform.Memory.Kind) Parameters {
         return zml.Tensor.toMemoryAll(self, memory);
     }
-};
-
-pub const AttentionMask = union(enum) {
-    standard: struct {
-        /// Restrict attention to keys at or before the query position.
-        causal: bool = true,
-        /// Optional left window size, including the current token.
-        /// Non-causal attention also includes every later valid key.
-        sliding_window: ?u32 = null,
-    },
-    /// Attend to keys at specific positions.
-    indices: zml.Tensor,
-
-    /// Attend to every valid key in the sequence.
-    pub const none: AttentionMask = .{ .standard = .{ .causal = false } };
-
-    pub fn isCausal(mask: AttentionMask) bool {
-        return switch (mask) {
-            .standard => |options| options.causal,
-            .indices => false,
-        };
-    }
-
-    pub fn slidingWindow(mask: AttentionMask) ?u32 {
-        return switch (mask) {
-            .standard => |options| options.sliding_window,
-            .indices => null,
-        };
-    }
-};
-
-pub const AttentionOptions = struct {
-    mask: AttentionMask = .{ .standard = .{} },
-    scale: ?f32 = null,
-    sink: ?zml.Tensor = null,
 };
 
 pub const KvCache = union(enum) {
@@ -232,19 +200,6 @@ pub const KvCache = union(enum) {
         const offset = slot_mapping.remainder(.scalar(page_size, slot_mapping.dtype()));
         return .{ page_index, offset };
     }
-
-    pub fn getPage(
-        self: KvCache,
-        page_index: zml.Tensor,
-    ) [2]zml.Tensor {
-        return switch (self) {
-            .split => |split| .{
-                split.k.slice(split.k.axis(.page), .dynSingle(page_index)),
-                split.v.slice(split.k.axis(.page), .dynSingle(page_index)),
-            },
-            .dense => @panic("TODO"),
-        };
-    }
 };
 
 pub const Partitioning = zml.ops.ManualPartitioning(Attention.forward);
@@ -253,7 +208,7 @@ pub fn pagedAttention(parameters: Parameters, q: zml.Tensor, k: zml.Tensor, v: z
     _ = k;
     _ = v;
     const args: Attention = .{ .parameters = parameters, .q = q, .kv_cache = kv_cache, .opts = opts };
-    return zml.ops.manualComputation2(Attention.forward, args, q.shape(), mesh, partitioning);
+    return zml.ops.manualComputation(Attention.forward, args, q.shape(), mesh, partitioning);
 }
 
 const Attention = struct {
@@ -280,7 +235,10 @@ const Attention = struct {
                 .split => |split| metal.pagedAttention(metal_parameters, args.q, split.k, split.v, args.opts),
                 .dense => std.debug.panic("fused KV pages are only supported with the mosaic_tpu backend", .{}),
             },
-            .stablehlo => |params| stablehlo.pagedAttention(params, args.q, args.kv_cache, args.opts),
+            .stablehlo => |params| switch (args.kv_cache) {
+                .split => |split| stablehlo.pagedAttention(params, args.q, split.k, split.v, args.opts),
+                .dense => std.debug.panic("fused KV pages are only supported with the mosaic_tpu backend", .{}),
+            },
             .tcl => |params| switch (args.kv_cache) {
                 .split => |split| tcl.paged.pagedAttention(params, args.q, split.k, split.v, args.opts),
                 .dense => std.debug.panic("TCL paged attention takes separate K and V pages", .{}),
@@ -478,12 +436,9 @@ test pagedAttention {
             const parameters: Parameters = .init(.fromBackend(backend_options_args));
 
             const head_spec: zml.Sharding.Partitioning.Logical = .parse(.{ .hkv = .model });
-            const ParameterSpecs = zml.meta.MapRestrict(zml.Tensor, zml.Sharding.Partitioning.Logical).map(Parameters);
             const partitioning: Partitioning = .{
                 .in_specs = .{
-                    .parameters = switch (parameters) {
-                        inline else => |_, tag| @unionInit(ParameterSpecs, @tagName(tag), .{ .block_table = .replicated, .seq_lens = .replicated, .query_start_len = .replicated }),
-                    },
+                    .parameters = try zml.ops.partitionSpecsAlloc(arena, parameters, .replicated),
                     .q = head_spec,
                     .kv_cache = .{ .split = .{ .k = head_spec, .v = head_spec } },
                     .opts = .{ .mask = .{ .standard = {} }, .sink = null },

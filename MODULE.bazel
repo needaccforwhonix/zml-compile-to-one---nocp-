@@ -19,11 +19,20 @@ bazel_dep(name = "aspect_rules_py", version = "1.8.4")
 bazel_dep(name = "bazel_skylib", version = "1.9.0")
 
 ## Needed by iree
-bazel_dep(name = "libbacktrace", version = "1.0.0-20250926-7939218")
+bazel_dep(name = "libbacktrace", version = "1.0.0-20250926-7939218.bcr.2")
 bazel_dep(name = "patchelf", version = "0.18.0.bcr.1")
 bazel_dep(name = "pcre2", version = "10.45")
 bazel_dep(name = "platforms", version = "1.1.0")
 bazel_dep(name = "protobuf", version = "35.0", repo_name = "com_google_protobuf")
+
+# The Zig-owned ELF link lacks section bounds for weak message defaults.
+single_version_override(
+    module_name = "protobuf",
+    patch_strip = 1,
+    patches = ["//:third_party/protobuf/zig-elf2-compat-35.0.patch"],
+    version = "35.0",
+)
+
 bazel_dep(name = "pybind11_bazel", version = "3.0.1")
 bazel_dep(name = "re2", version = "2025-11-05", repo_name = "com_googlesource_code_re2")
 bazel_dep(name = "rules_cc", version = "0.2.19")
@@ -52,12 +61,43 @@ bazel_dep(name = "rules_shell", version = "0.6.1")
 bazel_dep(name = "rules_swift", version = "3.6.1", repo_name = None)
 bazel_dep(name = "rules_zig", version = "0.17.0")
 
+# Pinned to rules_zig main.
+archive_override(
+    module_name = "rules_zig",
+    integrity = "sha256-YrYWPqxghMgRqOk7XIwbtqa2T3xtVUOVWyCKLpEyP58=",
+    patch_strip = 1,
+    patches = [
+        "//third_party/rules_zig:repair-eh-frame.patch",
+        "//third_party/rules_zig:static-cpp-runtime.patch",
+    ],
+    strip_prefix = "rules_zig-bd810a6746104a815189f22b33c938002ed11317",
+    urls = ["https://github.com/hermeticbuild/rules_zig/archive/bd810a6746104a815189f22b33c938002ed11317.tar.gz"],
+)
+
 bazel_dep(name = "tar.bzl", version = "0.10.4")
-bazel_dep(name = "llvm", version = "0.8.24")
+bazel_dep(name = "llvm", version = "0.8.27")
 bazel_dep(name = "libxml2", version = "2.15.3")
 bazel_dep(name = "xz", version = "5.4.5.bcr.9", repo_name = "llvm_xz")
 bazel_dep(name = "zlib-ng", version = "2.3.3", repo_name = "llvm_zlib")
+
+# The zlib-compatible API installs zconf.h as a public header.
+single_version_override(
+    module_name = "zlib-ng",
+    patch_strip = 1,
+    patches = ["//:third_party/zlib-ng/public-zconf-header.patch"],
+    version = "2.3.3.bcr.2",
+)
+
 bazel_dep(name = "zstd", version = "1.5.7.bcr.1", repo_name = "llvm_zstd")
+
+# Keep one zlib-compatible implementation in links that also use LLVM.
+single_version_override(
+    module_name = "zlib",
+    patch_strip = 1,
+    patches = ["//:third_party/zlib/use-zlib-ng.patch"],
+    version = "1.3.1.bcr.5",
+)
+
 bazel_dep(name = "with_cfg.bzl", version = "0.14.4")
 bazel_dep(name = "highway", version = "1.4.0")
 bazel_dep(name = "grpc", version = "1.80.0")
@@ -101,7 +141,7 @@ zig.index(file = "//bazel:zig_index.json")
 zig.toolchain(
     # Ensure Zig actions are run locally only
     extra_exec_compatible_with = ["//platforms:local_execution"],
-    zig_version = "0.17.0",
+    zig_version = "0.17.1",
 )
 zig.mirrors(urls = [
     "https://pkg.machengine.org/zig",
@@ -121,7 +161,11 @@ zig.mirrors(urls = [
 ])
 use_repo(zig, "zig_toolchains")
 
-register_toolchains("@rules_zig//zig/target:all")
+register_toolchains(
+    "//platforms:zig_linux_x86_64_glibc_toolchain",
+    "//platforms:zig_linux_aarch64_glibc_toolchain",
+    "@rules_zig//zig/target:all",
+)
 
 register_toolchains("@zig_toolchains//:all")
 
@@ -136,12 +180,31 @@ register_toolchains("//:translate_c_toolchain")
 # build graph.
 register_execution_platforms("//platforms:local_execution_platform")
 
-register_toolchains("//third_party/zls:toolchain")
+# Use the ZLS prebuilt with the absolute-path fix for Zig 0.17.
+zls = use_extension("@rules_zig//zig/zls:extensions.bzl", "zls", dev_dependency = True)
+zls.toolchain(
+    zig_version = "0.17.1",
+    zls_version = "0.17.0+hermetic.1",
+)
+use_repo(zls, "zls_toolchains")
+
+register_toolchains(
+    "@zls_toolchains//:all",
+    dev_dependency = True,
+)
 
 ###
 
 ### LLVM Bootstrapped toolchains
 register_toolchains("@llvm//toolchain:all")
+
+osx = use_extension("@llvm//extensions:osx.bzl", "osx")
+osx.frameworks(names = [
+    "CoreFoundation",
+    "Foundation",
+    "IOKit",
+])
+osx.libraries(names = ["libIOReport"])
 ###
 
 uv = use_extension("@rules_python//python/uv:uv.bzl", "uv", dev_dependency = True)
@@ -283,15 +346,23 @@ http_archive(
 
 http_aea_archive = use_repo_rule("//bazel:http_aea_archive.bzl", "http_aea_archive")
 
+# See platforms/metal/README.md for how to update this toolchain.
 http_aea_archive(
     name = "metal_toolchain",
-    archive_decryption_key = "v7VbaT39JmQPp5p4N3HoVPAKcZ5vyhY+nnjMRD79z5E=",
+    archive_decryption_key = "zIZ89LUdcdQ66mceeKpURt8POdwcLIu57HoZzQrxsPI=",
     build_file = "//platforms/metal:metal_toolchain.BUILD.bazel",
-    canonical_id = "com.apple.MobileAsset.MetalToolchain-17B54",
-    includes = ["Metal.xctoolchain/*"],
-    sha256 = "84f1cec3984878294777349e794f7bff0407e501a728bd600dc8605fa36abf6f",
+    canonical_id = "com.apple.MobileAsset.MetalToolchain-27B47",
+    includes = [
+        "Metal.xctoolchain/usr/metal/32023/bin/air-as",
+        "Metal.xctoolchain/usr/metal/32023/bin/air-lld",
+        "Metal.xctoolchain/usr/metal/32023/bin/air-opt",
+        "Metal.xctoolchain/usr/metal/32023/bin/metal",
+        "Metal.xctoolchain/usr/metal/32023/bin/metallib",
+        "Metal.xctoolchain/usr/metal/32023/lib/clang/32023/*",
+    ],
+    sha256 = "fcea0f3c0b038950bfe1c838ec05af56589b62591c9f9892457bfc1e2b6513d9",
     urls = [
-        "https://updates.cdn-apple.com/2025/mobileassets/022-20354/192ADD28-31EE-43C8-972D-E5BED5FB1845/com_apple_MobileAsset_MetalToolchain/637B0E26-E00A-488B-BA3B-CB50A8ECFD74.aar",
+        "https://updates.cdn-apple.com/MobileAssets2026/mobileassets/022-22478/8A094E5D-0597-4526-BA3F-A3C56614D1E5/com_apple_MobileAsset_MetalToolchain/0FA81854-B432-47C5-9913-0A496FDCAC4B.aar",
     ],
 )
 
@@ -318,12 +389,7 @@ use_repo(
     "translate-c",
     "uucode",
     "xla",
-    "zigimg",
     "zio",
-    "zls",
-    "zls_diffz",
-    "zls_known_folders",
-    "zls_lsp",
 )
 
 xla = use_extension("//third_party/xla:xla.bzl", "xla")

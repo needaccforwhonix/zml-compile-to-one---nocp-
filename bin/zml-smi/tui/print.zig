@@ -7,11 +7,55 @@ const image_cache = @import("image_cache.zig");
 const Overview = @import("pages/overview.zig");
 
 fn silentResize(vx: *vaxis.Vaxis, allocator: std.mem.Allocator, winsize: vaxis.Winsize) !void {
+    var screen = try vaxis.Screen.init(allocator, winsize);
+    errdefer screen.deinit(allocator);
+    screen.width_method = vx.caps.unicode;
+
+    const screen_last = try vaxis.AllocatingScreen.init(allocator, winsize.cols, winsize.rows);
+
     vx.screen.deinit(allocator);
-    vx.screen = try vaxis.Screen.init(allocator, winsize);
-    vx.screen.width_method = vx.caps.unicode;
     vx.screen_last.deinit(allocator);
-    vx.screen_last = try vaxis.AllocatingScreen.init(allocator, winsize.cols, winsize.rows);
+    vx.screen = screen;
+    vx.screen_last = screen_last;
+}
+
+fn resetModes(vx: *vaxis.Vaxis, tty: *std.Io.Writer) !void {
+    tty.writeAll(vaxis.ctlseqs.show_cursor) catch {};
+    tty.writeAll(vaxis.ctlseqs.sgr_reset) catch {};
+    if (vx.screen.cursor_shape != .default) {
+        tty.print(vaxis.ctlseqs.cursor_shape, .{@backingInt(vaxis.Cell.CursorShape.default)}) catch {};
+    }
+    if (vx.state.kitty_keyboard) {
+        try tty.writeAll(vaxis.ctlseqs.csi_u_pop);
+        vx.state.kitty_keyboard = false;
+    }
+    if (vx.state.mouse) {
+        try vx.setMouseMode(tty, false);
+    }
+    if (vx.state.bracketed_paste) {
+        try vx.setBracketedPaste(tty, false);
+    }
+    if (vx.state.color_scheme_updates) {
+        try tty.writeAll(vaxis.ctlseqs.color_scheme_reset);
+        vx.state.color_scheme_updates = false;
+    }
+    if (vx.state.in_band_resize) {
+        try tty.writeAll(vaxis.ctlseqs.in_band_resize_reset);
+        vx.state.in_band_resize = false;
+    }
+    if (vx.state.changed_default_fg) {
+        try tty.writeAll(vaxis.ctlseqs.osc10_reset);
+        vx.state.changed_default_fg = false;
+    }
+    if (vx.state.changed_default_bg) {
+        try tty.writeAll(vaxis.ctlseqs.osc11_reset);
+        vx.state.changed_default_bg = false;
+    }
+    if (vx.state.changed_cursor_color) {
+        try tty.writeAll(vaxis.ctlseqs.osc12_reset);
+        vx.state.changed_cursor_color = false;
+    }
+    try tty.flush();
 }
 
 pub fn run(allocator: std.mem.Allocator, io: std.Io, env_map: *std.process.Environ.Map, state: *data.SystemState) !void {
@@ -22,7 +66,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, env_map: *std.process.Envir
     var vx = try vaxis.init(io, allocator, env_map, .{});
     defer {
         // Reset terminal modes without clearing screen content.
-        vx.resetModes(tty.writer()) catch {};
+        resetModes(&vx, tty.writer()) catch {};
         var buf: [256]u8 = undefined;
         var discarding: std.Io.Writer.Discarding = .init(&buf);
         vx.deinit(allocator, &discarding.writer);
@@ -48,14 +92,18 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, env_map: *std.process.Envir
     }
 
     image_cache.global.loadAll(&vx, allocator, tty.writer());
-    defer image_cache.global.deinit(allocator);
+    defer image_cache.global.deinit();
 
     vxfw.DrawContext.init(vx.screen.width_method);
 
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
 
-    const content_w: u16 = @min(@as(u16, @intCast(vx.screen.width)), Overview.host_line_width + 2);
+    const max_content_w = Overview.host_line_width + 2;
+    const content_w: u16 = if (vx.screen.width == 0)
+        max_content_w
+    else
+        @min(@as(u16, @intCast(vx.screen.width)), max_content_w);
 
     var viewing_device: ?u16 = null;
     var overview = try Overview.init(allocator, state, null, &viewing_device);

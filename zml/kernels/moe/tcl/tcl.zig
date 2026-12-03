@@ -1,270 +1,168 @@
 //! Furiosa RNGD fused experts in TCL, after Furiosa's production kernels.
-//!
-//! Few tokens (at most `experts / top_k`): activation stationary, each token
-//! gathers the weights of its experts and the down projection contracts over
-//! the experts and the intermediate axis at once.
-//!
-//! More tokens: blockwise. The kernel routes on the device: routes are placed
-//! in expert-major blocks of `BB` rows (one-hot, cumulative sums), then a
-//! device loop over the used chunks of `BGi` blocks gathers each block's
-//! expert weights and runs both projections; outputs are gathered back per
-//! route and weighted.
 const std = @import("std");
-
-const builder = @import("dsl/tcl/builder");
 
 const stdx = @import("stdx");
 
-const zml = @import("../../../zml.zig");
+const nn = @import("zml/nn");
+
+const zml = @import("zml/core");
 const Tensor = zml.Tensor;
 const tcl = zml.kernel.tcl;
+const kernels = @import("moe.zig");
+const api = @import("zml/kernels/moe/api");
 
-/// `input` is `{.t, .d}`, `topk_ids` and `topk_weights` `{.t, .topk}`, `gate_up` `{.expert, .dout = 2 * inter (gate then up), .d}`
-/// and `down` `{.expert, .d, .dout = inter}`, all bf16 but the ids (i32).
-/// SwiGLU, routing weights applied after the down projection.
-pub fn fusedExperts(input: Tensor, topk_ids: Tensor, topk_weights: Tensor, gate_up_linear: zml.nn.Linear, down_linear: zml.nn.Linear, opts: zml.moe.Options) Tensor {
-    stdx.debug.assert(!opts.quantize_input and opts.routing_weight_placement == .after_down, "TCL MoE applies routing weights after the down projection, without FP8 input quantization", .{});
-    stdx.debug.assert(opts.activation == .swiglu and std.meta.eql(opts.activation.swiglu, .{}), "TCL MoE supports SwiGLU without limit, scale or bias", .{});
-    stdx.debug.assert(gate_up_linear.quantization == null and down_linear.quantization == null, "TCL MoE takes bf16 experts", .{});
+/// `input` is `{.t, .d}`, routing IDs and weights are `{.t, .topk}`, `gate_up`
+/// is `{.expert, .dout = 2 * inter (gate then up), .d}`, and `down` is
+/// `{.expert, .d, .dout = inter}`. Experts are BF16 or block-128 FP8 with
+/// BF16/F32 scales. Supports plain SwiGLU and BF16 GEGLU with tanh GELU.
+pub fn fusedExperts(input: Tensor, routing: api.LocalRouting, gate_up_linear: nn.Linear, down_linear: nn.Linear, opts: api.Options) Tensor {
+    const topk_ids = routing.localIds();
+    stdx.debug.assert(!opts.quantize_input and opts.routing_weight_placement == .after_down, "TCL MoE requires quantize_input=false and routing_weight_placement=after_down", .{});
     stdx.debug.assert(gate_up_linear.bias == null and down_linear.bias == null, "TCL MoE takes experts without bias", .{});
+    stdx.debug.assert(opts.normalize.per_route_after_down == null, "tcl backend does not support normalize.per_route_after_down", .{});
+    stdx.debug.assert(input.dtype() == .bf16 and topk_ids.dtype() == .i32, "TCL MoE takes BF16 activations and i32 ids", .{});
+    const format = expertFormat(gate_up_linear, down_linear);
+    const swiglu = opts.activation == .swiglu and std.meta.eql(opts.activation.swiglu, .{});
+    stdx.debug.assert(swiglu or (format == .bf16 and opts.activation == .geglu_tanh), "TCL MoE supports plain SwiGLU or GEGLU-tanh with BF16 experts, got {s}", .{@tagName(opts.activation)});
+
     const gate_up = gate_up_linear.weight;
     const down = down_linear.weight;
-    stdx.debug.assert(input.dtype() == .bf16 and gate_up.dtype() == .bf16 and down.dtype() == .bf16 and topk_ids.dtype() == .i32, "TCL MoE takes bf16 activations and experts, i32 ids", .{});
-    const t = input.dim(.t);
-    const k = topk_ids.dim(.topk);
-    const cfg: Cfg = .{
-        .t = t,
-        .k = k,
-        .e = gate_up.dim(.expert),
-        .d = input.dim(.d),
-        .i = down.dim(.dout),
+    const cfg: kernels.Cfg = .{
+        .num_tokens = input.dim(.t),
+        .top_k = topk_ids.dim(.topk),
+        .local_num_experts = gate_up.dim(.expert),
+        .hidden_size = input.dim(.d),
+        .expert_intermediate_size = down.dim(.dout),
+        .weight_scale_dtype = switch (format) {
+            .bf16 => .bf16,
+            .fp8_block128 => |s| tcl.from(s.gate_up.dtype()),
+        },
+        .activation = std.meta.activeTag(opts.activation),
     };
-    stdx.debug.assert(gate_up.dim(.dout) == 2 * cfg.i and down.dim(.d) == cfg.d and gate_up.dim(.d) == cfg.d, "TCL MoE: mismatched expert shapes", .{});
+    stdx.debug.assert(gate_up.dim(.dout) == 2 * cfg.expert_intermediate_size and down.dim(.d) == cfg.hidden_size and gate_up.dim(.d) == cfg.hidden_size, "TCL MoE: mismatched expert shapes", .{});
 
-    const x = input.reshape(.{ t, cfg.d });
-    const ids = topk_ids.reshape(.{ t, k });
-    const weights = topk_weights.convert(.f32).reshape(.{ t, k });
-    const out_shape = x.shape();
-    const y = if (cfg.t * cfg.k <= cfg.e)
-        ActivationStationary.call(.{ .x = x, .ids = ids, .w = weights, .gate_up = gate_up, .down = down }, .{ .y = out_shape }, .{ .cfg = cfg }).y
-    else
-        Blockwise.call(.{ .x = x, .ids = ids, .w = weights, .gate_up = gate_up, .down = down }, .{ .y = out_shape }, .{ .cfg = cfg }).y;
-    return y.reshape(input.shape());
+    const weights = routing.weights.convert(.f32);
+    const local_weights = switch (format) {
+        .bf16 => weights,
+        .fp8_block128 => topk_ids.cmp(.GE, .scalar(0, .i32)).select(weights, .scalar(0, .f32)),
+    };
+    return switch (format) {
+        .bf16 => selectScheduleAndRun(.bf16, cfg, .{ .x = input, .ids = topk_ids, .w = local_weights, .gate_up = gate_up, .down = down }),
+        .fp8_block128 => |s| selectScheduleAndRun(.fp8_block128, cfg, .{
+            .x = input,
+            .ids = topk_ids,
+            .w = local_weights,
+            .gate_up = gate_up,
+            .down = down,
+            .gate_up_scale = s.gate_up,
+            .down_scale = s.down,
+        }),
+    };
 }
 
-pub const Cfg = struct { t: i64, k: i64, e: i64, d: i64, i: i64 };
+const Scales = struct { gate_up: Tensor, down: Tensor };
 
-const Axes = struct {
-    T: tcl.Axis,
-    K: tcl.Axis,
-    E: tcl.Axis,
-    D: tcl.Axis,
-    I: tcl.Axis,
-    I2: tcl.Axis,
-    S2: tcl.Axis,
-    S1: tcl.Axis,
-
-    fn init(b: *tcl.Builder, cfg: Cfg) Axes {
-        return .{
-            .T = b.axis("T", cfg.t),
-            .K = b.axis("K", cfg.k),
-            .E = b.axis("E", cfg.e),
-            .D = b.axis("D", cfg.d),
-            .I = b.axis("I", cfg.i),
-            .I2 = b.axis("I2", 2 * cfg.i),
-            .S2 = b.axis("S2", 2),
-            .S1 = b.axis("S1", 1),
-        };
-    }
+const Format = union(kernels.Format) {
+    bf16: void,
+    fp8_block128: Scales,
 };
 
-fn args(b: *tcl.Builder, a: Axes) tcl.FinishError!Args {
-    const t = try b.declareArgs(.{
-        .x = .{ .dtype = .bf16, .axes = &.{ a.T, a.D } },
-        .ids = .{ .dtype = .i32, .axes = &.{ a.T, a.K } },
-        .w = .{ .dtype = .f32, .axes = &.{ a.T, a.K } },
-        .gate_up = .{ .dtype = .bf16, .axes = &.{ a.E, a.I2, a.D } },
-        .down = .{ .dtype = .bf16, .axes = &.{ a.E, a.D, a.I } },
-    });
-    return .{ .x = t.x, .ids = t.ids, .w = t.w, .gate_up = t.gate_up, .down = t.down };
+fn expertFormat(gate_up: nn.Linear, down: nn.Linear) Format {
+    const scheme = gate_up.quantizationScheme();
+    stdx.debug.assert(scheme == down.quantizationScheme(), "TCL MoE projections must have matching quantization schemes", .{});
+    return switch (scheme orelse {
+        stdx.debug.assert(gate_up.weight.dtype() == .bf16 and down.weight.dtype() == .bf16, "TCL MoE unquantized expert weights must be BF16", .{});
+        return .bf16;
+    }) {
+        .fp8_block128 => blk: {
+            const scales: Scales = .{ .gate_up = fp8Scales(gate_up), .down = fp8Scales(down) };
+            stdx.debug.assert(scales.gate_up.dtype() == scales.down.dtype(), "TCL MoE projection scales must have matching types", .{});
+            break :blk .{ .fp8_block128 = scales };
+        },
+        else => |unsupported| stdx.debug.panic("TCL MoE does not support quantization scheme {s}", .{@tagName(unsupported)}),
+    };
 }
 
-const Args = struct { x: builder.Tensor, ids: builder.Tensor, w: builder.Tensor, gate_up: builder.Tensor, down: builder.Tensor };
-
-/// `silu(gate) * up` of `h = [batch..., S2, I]` (gate first), times
-/// `weights` (`[batch...]`) unless null.
-fn gated(b: *tcl.Builder, a: Axes, h: builder.Tensor, batch: []const tcl.Axis, weights: ?builder.Tensor) tcl.FinishError!builder.Tensor {
-    var sliced: [4]tcl.Axis = undefined;
-    var flat: [3]tcl.Axis = undefined;
-    @memcpy(sliced[0..batch.len], batch);
-    @memcpy(flat[0..batch.len], batch);
-    sliced[batch.len] = a.S1;
-    sliced[batch.len + 1] = a.I;
-    flat[batch.len] = a.I;
-    const s = sliced[0 .. batch.len + 2];
-    const f = flat[0 .. batch.len + 1];
-    const gate = try b.reshape(try b.slice(h, a.S2, 0, s, .{}), f, .{});
-    const up = try b.reshape(try b.slice(h, a.S2, 1, s, .{}), f, .{});
-    // Interleaving requires one binary instruction; SwiGLU chains several.
-    const op = b.tensorOperation(.{ .tactic = .elementwise });
-    const g = op.fetch(gate, .{});
-    var v = g.sigmoid().mulf(g).mulf(op.fetch(up, .{}));
-    if (weights) |w| v = v.mulf(op.fetch(w, .{}));
-    return op.commit(v, .{ .dtype = .bf16 });
+fn fp8Scales(linear: nn.Linear) Tensor {
+    const q = linear.quantization.?;
+    stdx.debug.assert(linear.weight.dtype() == .f8e4m3fn and !q.swizzled_scales and q.global_scale == null and q.input_scale == null, "TCL MoE takes plain E4M3FN block-128 weights", .{});
+    stdx.debug.assert(q.scales.dtype() == .bf16 or q.scales.dtype() == .f32, "TCL MoE FP8 scales must be BF16 or F32", .{});
+    const w = linear.weight;
+    const scale = q.scales;
+    stdx.debug.assert(@mod(w.dim(.d), 128) == 0 and @mod(w.dim(.dout), 128) == 0 and scale.dim(.expert) == w.dim(.expert) and scale.dim(.d) * 128 == w.dim(.d) and scale.dim(.dout) * 128 == w.dim(.dout), "TCL MoE FP8 scales must cover 128x128 weight blocks", .{});
+    return scale;
 }
 
-/// Furiosa's compiler configuration for MoE kernels (`qwen3_moe/config.py`):
-/// IO-bound tactics for activation stationary, compute-bound for blockwise.
-/// Keep the compiler's default lowering mode and omit the adaptive-einsum and
-/// half-VRF settings removed in TCC 2026.5.
-fn configure(b: *tcl.Builder, blockwise: bool) void {
-    if (blockwise) b.compilerConfig(.{
-        .enable_einsum_fusion = true,
-        .padding_policy = .{ .Small = 1.1 },
-        .instruction_mem_budget = 0xB0000,
-        .reshape_einsum_mode = .{ .Reshape = .{ .permute = true } },
-        .tensor_unit_bridge_threshold_in_page = 12,
-        .allow_external_operators = false,
-        .enable_tactic_pruning = false,
-        .scheduler_beam_search = true,
-        .allow_reduce_by_ve_cluster_chip_reduce = false,
-        .allow_reduce_by_ve_cluster_chip_reduce_base_population = false,
-        .tactic_hint = .{ .ForLlmModelComputeBound = 200 },
-        .dma_preference = 1.2,
-        .propagate_sparse_axis_from_op = "None",
-    }) else b.compilerConfig(.{
-        .enable_einsum_fusion = true,
-        .padding_policy = .{ .Small = 1.1 },
-        .instruction_mem_budget = 0xB0000,
-        .reshape_einsum_mode = .{ .Reshape = .{ .permute = true } },
-        .tensor_unit_bridge_threshold_in_page = 12,
-        .allow_external_operators = false,
-        .enable_tactic_pruning = false,
-        .scheduler_beam_search = true,
-        .allow_reduce_by_ve_cluster_chip_reduce = false,
-        .allow_reduce_by_ve_cluster_chip_reduce_base_population = false,
-        .tactic_hint = .{ .ForLlmModelIOBound = 200 },
-        .num_transaction_simulation_per_pe = 1024,
-        .dma_preference = 0.8,
-        .propagate_sparse_axis_from_op = "None",
-    });
+// Maximum total input tokens per MoE call before padding for the FP8
+// small-batch schedule. It loads each used expert's weights once and reuses
+// them across the batch.
+// Larger batches fall back to per-route or blockwise dispatch.
+const fp8_small_batch_max_tokens = 64;
+
+fn selectScheduleAndRun(comptime format: kernels.Format, cfg: kernels.Cfg, inputs: kernels.Kernel(format, .per_route).Inputs) Tensor {
+    if (format == .fp8_block128 and cfg.num_tokens <= fp8_small_batch_max_tokens) {
+        return run(format, .small_batch, cfg, inputs);
+    }
+    if (cfg.num_tokens * cfg.top_k <= cfg.local_num_experts) {
+        return run(format, .per_route, cfg, inputs);
+    }
+    return run(format, .blockwise, cfg, inputs);
 }
 
-pub const ActivationStationary = tcl.Kernel(Cfg, .{
-    .name = "moe_activation_stationary",
-    .inputs = &.{ "x", "ids", "w", "gate_up", "down" },
-    .outputs = &.{"y"},
-    .run = struct {
-        fn run(b: *tcl.Builder, cfg: Cfg) tcl.FinishError!void {
-            configure(b, false);
-            const a: Axes = .init(b, cfg);
-            const in = try args(b, a);
-            const gate_up = try b.reshape(in.gate_up, &.{ a.E, a.S2, a.I, a.D }, .{});
-            const gu = try b.gather(gate_up, in.ids, a.E, &.{ a.T, a.K, a.S2, a.I, a.D }, .{});
-            const dn = try b.gather(in.down, in.ids, a.E, &.{ a.T, a.K, a.D, a.I }, .{});
+fn run(comptime format: kernels.Format, comptime schedule: kernels.Schedule, cfg: kernels.Cfg, inputs: kernels.Kernel(format, .per_route).Inputs) Tensor {
+    const call_cfg, const prepared = if (schedule == .small_batch)
+        prepareFp8SmallBatch(cfg, inputs)
+    else
+        .{ cfg, prepareRoutedInputs(cfg, inputs) };
 
-            var op = b.tensorOperation(.{});
-            const h = try op.commit(op.contract(in.x, gu, &.{ a.T, a.K, a.S2, a.I }), .{});
-            // Routing weights scale the activations, so the down projection
-            // also sums over the experts.
-            const act = try gated(b, a, h, &.{ a.T, a.K }, in.w);
-            op = b.tensorOperation(.{});
-            b.ret(&.{try op.commit(op.contract(act, dn, &.{ a.T, a.D }), .{ .dtype = .bf16 })});
-        }
-    }.run,
-});
+    const shape = prepared.x.shape();
+    var y = kernels.Kernel(format, schedule).call(prepared, .{ .y = shape }, .{ .cfg = call_cfg }).y;
 
-/// Rows per expert block: the next power of two of the routes per expert.
-pub fn blockRows(cfg: Cfg) i64 {
-    const per_expert = std.math.divCeil(i64, cfg.t * cfg.k, cfg.e) catch unreachable;
-    return @intCast(std.math.ceilPowerOfTwo(u64, @intCast(@max(per_expert, 4))) catch unreachable);
+    if (schedule == .small_batch) y = y.slice(0, .{ .end = cfg.num_tokens });
+    return y.reshape(inputs.x.shape());
 }
 
-const blocks_per_chunk = 32;
+fn prepareRoutedInputs(cfg: kernels.Cfg, inputs: anytype) @TypeOf(inputs) {
+    var prepared = inputs;
+    prepared.x = inputs.x.reshape(.{ cfg.num_tokens, cfg.hidden_size });
+    const ids = inputs.ids.reshape(.{ cfg.num_tokens, cfg.top_k });
+    const w = inputs.w.reshape(.{ cfg.num_tokens, cfg.top_k });
+    // These kernels gather every route, and blockwise also scatters each route
+    // into an expert slot. Give nonlocal routes a valid slot and zero weight.
+    const valid = ids.cmp(.GE, Tensor.scalar(0, .i32)).logical(.AND, ids.cmp(.LT, Tensor.scalar(cfg.local_num_experts, .i32)));
+    prepared.ids = valid.select(ids, Tensor.scalar(0, .i32));
+    prepared.w = valid.select(w, Tensor.scalar(0, .f32));
+    return prepared;
+}
 
-pub const Blockwise = tcl.Kernel(Cfg, .{
-    .name = "moe_blockwise",
-    .inputs = &.{ "x", "ids", "w", "gate_up", "down" },
-    .outputs = &.{"y"},
-    .run = struct {
-        fn run(b: *tcl.Builder, cfg: Cfg) tcl.FinishError!void {
-            configure(b, true);
-            const a: Axes = .init(b, cfg);
-            const in = try args(b, a);
-            const bb = blockRows(cfg);
-            // One block per expert at least, then enough for every route.
-            const max_blocks = std.math.divCeil(i64, @max(cfg.t * cfg.k - cfg.e, 0), bb) catch unreachable;
-            const chunks = std.math.divCeil(i64, max_blocks + cfg.e, blocks_per_chunk) catch unreachable;
-            const BB = b.axis("BB", bb);
-            const BGi = b.axis("BGi", blocks_per_chunk);
-            const Go = b.axis("Go", chunks);
-            const BG = b.axis("BG", chunks * blocks_per_chunk);
-            const GB = b.axis("GB", chunks * blocks_per_chunk * bb);
-            const T, const K, const E, const D, const I = .{ a.T, a.K, a.E, a.D, a.I };
-
-            // Routing: route (t, k) goes to row `slot` of block `start[e] + rank`.
-            const experts = try b.arange(cfg.e, .i32, &.{E}, .{});
-            var op = b.tensorOperation(.{ .tactic = .einsum_by_ve });
-            const dist = try op.commit(op.fetch(in.ids, .{}).subi(op.fetch(experts, .{})), .{});
-            op = b.tensorOperation(.{});
-            const onehot = try op.commit(op.where(dist, .eq, 0, 1, 0), .{});
-            op = b.tensorOperation(.{});
-            const rank = try op.commit(op.fetch(onehot, .{}).cumsum(&.{ T, K }), .{});
-            op = b.tensorOperation(.{});
-            const log2_bb: i64 = std.math.log2_int(u64, @intCast(bb));
-            const blocks = try op.commit(op.fetch(onehot, .{}).reduce(&.{ T, K }, .addi).addi(bb - 1).binary(.shr_arith, log2_bb), .{});
-            op = b.tensorOperation(.{});
-            const block_end = try op.commit(op.fetch(blocks, .{}).cumsum(&.{E}), .{});
-            op = b.tensorOperation(.{});
-            const start_rows = try op.commit(op.fetch(block_end, .{}).subi(op.fetch(blocks, .{})).muli(bb), .{});
-            op = b.tensorOperation(.{});
-            const slot = try op.commit(op.fetch(rank, .{}).addi(op.fetch(start_rows, .{})).muli(op.fetch(onehot, .{})).reduce(&.{E}, .addi).subi(1), .{});
-            // The expert of block g: how many experts end at or before g.
-            const block_ids = try b.arange(chunks * blocks_per_chunk, .i32, &.{BG}, .{});
-            op = b.tensorOperation(.{ .tactic = .einsum_by_ve });
-            const ends = try op.commit(op.fetch(block_end, .{}).subi(op.fetch(block_ids, .{})), .{});
-            op = b.tensorOperation(.{});
-            const ended = try op.commit(op.where(ends, .le, 0, 1, 0), .{});
-            op = b.tensorOperation(.{});
-            // Padding blocks past the last expert reuse the last one.
-            const block_expert = try op.commit(op.fetch(ended, .{}).reduce(&.{E}, .addi).binary(.mini, cfg.e - 1), .{});
-            const used = try b.symExpr(.div, try b.symExpr(.add, try b.reduceMaxI32(block_end), blocks_per_chunk - 1), blocks_per_chunk);
-
-            // Rows of unused slots are never read back.
-            const rows = try b.reshape(try b.scatter(in.x, slot, GB, &.{ GB, D }, .{}), &.{ Go, BGi, BB, D }, .{});
-            const chunk_experts = try b.reshape(block_expert, &.{ Go, BGi }, .{});
-            const gate_up = try b.reshape(in.gate_up, &.{ E, a.S2, I, D }, .{});
-
-            var loop = b.openFor(used, .{try b.scratchpad(.bf16, &.{ Go, BGi, BB, D })});
-            {
-                const chunk = try b.indexRead(rows, loop.iv);
-                const ids = try b.indexRead(chunk_experts, loop.iv);
-                const gu = try b.gather(gate_up, ids, E, &.{ BGi, a.S2, I, D }, .{});
-                const dn = try b.gather(in.down, ids, E, &.{ BGi, D, I }, .{});
-                op = b.tensorOperation(.{});
-                const h = try op.commit(op.contract(chunk, gu, &.{ BGi, BB, a.S2, I }), .{});
-                const act = try gated(b, a, h, &.{ BGi, BB }, null);
-                op = b.tensorOperation(.{});
-                const y = try op.commit(op.contract(act, dn, &.{ BGi, BB, D }), .{ .dtype = .bf16 });
-                try loop.yield(.{try b.indexWrite(loop.carried[0], loop.iv, y)});
-            }
-            const out = loop.results[0];
-
-            const per_route = try b.gather(try b.reshape(out, &.{ GB, D }, .{}), slot, GB, &.{ T, K, D }, .{});
-            op = b.tensorOperation(.{});
-            b.ret(&.{try op.commit(op.fetch(per_route, .{ .typecast_to = .f32 }).mulf(op.fetch(in.w, .{})).reduce(&.{K}, .addf), .{ .dtype = .bf16 })});
-        }
-    }.run,
-});
+fn prepareFp8SmallBatch(cfg: kernels.Cfg, inputs: kernels.Kernel(.fp8_block128, .small_batch).Inputs) struct { kernels.Cfg, @TypeOf(inputs) } {
+    // WORKAROUND (TCC 2026.5.0b0): a token count other than a power of two
+    // panics its adder tree ("Fail to cover valid range", 5 tokens padded
+    // to 8): pad with unrouted tokens.
+    var padded = cfg;
+    padded.num_tokens = @intCast(std.math.ceilPowerOfTwo(u64, @intCast(cfg.num_tokens)) catch unreachable);
+    const pad = padded.num_tokens - cfg.num_tokens;
+    var prepared = inputs;
+    prepared.x = inputs.x.pad(0, .{ .t = Tensor.Pad{ .high = pad } }).reshape(.{ padded.num_tokens, cfg.hidden_size });
+    prepared.ids = inputs.ids.pad(-1, .{ .t = Tensor.Pad{ .high = pad } }).reshape(.{ padded.num_tokens, cfg.top_k });
+    prepared.w = inputs.w.pad(0, .{ .t = Tensor.Pad{ .high = pad } }).reshape(.{ padded.num_tokens, cfg.top_k });
+    return .{ padded, prepared };
+}
 
 test "tcl fused experts run on furiosa" {
+    try testFusedExperts(.{ .swiglu = .{} });
+    try testFusedExperts(.geglu_tanh);
+}
+
+fn testFusedExperts(activation: api.Activation) !void {
     const platform = zml.testing.env();
     if (platform.target != .furiosa) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     const bf16 = zml.floats.BFloat16;
 
-    // 2 * 4 <= 8 experts is activation stationary, 16 tokens is blockwise.
+    // With two routes per token and eight experts, four tokens use per-route
+    // dispatch and sixteen use blockwise dispatch.
     for ([_]i64{ 4, 16 }) |t| {
         const k = 2;
         const e = 8;
@@ -276,15 +174,21 @@ test "tcl fused experts run on furiosa" {
         const gu: Tensor = .init(.{ .expert = e, .dout = 2 * i, .d = d }, .bf16);
         const dn: Tensor = .init(.{ .expert = e, .d = d, .dout = i }, .bf16);
         const Mod = struct {
-            pub fn forward(x_: Tensor, ids_: Tensor, w_: Tensor, gu_: Tensor, dn_: Tensor) Tensor {
-                return fusedExperts(x_, ids_, w_, .init(gu_, null, .dout), .init(dn_, null, .dout), .{
-                    .activation = .{ .swiglu = .{} },
+            pub fn forward(x_: Tensor, ids_: Tensor, w_: Tensor, gu_: Tensor, dn_: Tensor, act: api.Activation) Tensor {
+                const routing: api.LocalRouting = .{
+                    .ids = ids_,
+                    .weights = w_,
+                    .global_num_experts = @intCast(gu_.dim(.expert)),
+                    .local_num_experts = @intCast(gu_.dim(.expert)),
+                };
+                return fusedExperts(x_, routing, .init(gu_, null, .dout), .init(dn_, null, .dout), .{
+                    .activation = act,
                     .quantize_input = false,
                     .routing_weight_placement = .after_down,
                 });
             }
         };
-        var exe = try zml.module.compile(allocator, io, Mod.forward, .{ x, ids, w, gu, dn }, platform, .{});
+        var exe = try platform.compileFn(allocator, io, Mod.forward, .{ x, ids, w, gu, dn, activation }, .{});
         defer exe.deinit();
 
         var prng: std.Random.DefaultPrng = .init(@intCast(t));
@@ -336,7 +240,12 @@ test "tcl fused experts run on furiosa" {
                         g += xv * hgu[(ex * 2 * i + n) * d + m].toF32();
                         u += xv * hgu[(ex * 2 * i + i + n) * d + m].toF32();
                     }
-                    act[n] = g / (1 + @exp(-g)) * u;
+                    const gate = switch (activation) {
+                        .swiglu => g / (1 + @exp(-g)),
+                        .geglu_tanh => 0.5 * g * (1 + std.math.tanh(@sqrt(2.0 / std.math.pi) * (g + 0.044715 * g * g * g))),
+                        else => unreachable,
+                    };
+                    act[n] = gate * u;
                 }
                 for (0..d) |m| {
                     var y: f32 = 0;

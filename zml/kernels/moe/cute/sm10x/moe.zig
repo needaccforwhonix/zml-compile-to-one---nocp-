@@ -4,26 +4,32 @@
 //! rows in route order, and the top-k reduction. MXFP4 applies routing weights
 //! before the down projection, with the reference model's BF16 rounding.
 const std = @import("std");
-const stdx = @import("stdx");
 
-const zml = @import("../../../../zml.zig");
+const Nvfp4QuantizationStrategy = @import("zml/quantization").Nvfp4QuantizationStrategy;
+const RoutingWeightPlacement = @import("zml/kernels/moe/api").RoutingWeightPlacement;
+const stdx = @import("stdx");
+const triton_kernels = @import("zml/kernels/moe/triton").kernels;
+const zml = @import("zml/core");
+
 pub const mxfp4 = @import("mxfp4.zig");
 pub const mxfp4_persistent = @import("persistent_mxfp4.zig");
 pub const nvfp4 = @import("nvfp4.zig");
 pub const nvfp4_persistent = @import("persistent_nvfp4.zig");
 const reduce = @import("reduce.zig");
-const triton_kernels = @import("../../triton/moe.zig");
 
 pub const Mxfp4Inputs = struct {
     /// `[tokens, hidden]` BF16.
     x: zml.Tensor,
     /// `[tokens, topk]` FP32.
     routing_weights: zml.Tensor,
+    /// `[experts, 2 * intermediate, hidden / 2]` packed FP4, gate/up rows interleaved by 8.
     w1: zml.Tensor,
-    /// `w1` scales in the 128x4 tensor-core layout (rows tiled by 4x32, columns by 4).
+    /// `[experts, hidden / 128, 2 * intermediate]` i32 words of four E8M0 scales,
+    /// in MN-major 128x4 atoms, with rows interleaved like `w1`.
     s1: zml.Tensor,
+    /// `[experts, hidden, intermediate / 2]` packed FP4.
     w2: zml.Tensor,
-    /// `w2` scales in the 128x4 tensor-core layout (rows tiled by 4x32, columns by 4).
+    /// `[experts, intermediate / 128, hidden]` i32 words in MN-major 128x4 atoms.
     s2: zml.Tensor,
     /// `[tokens, topk]` local expert ids.
     ids: zml.Tensor,
@@ -74,11 +80,9 @@ fn tileN(tokens: i64, experts: i64, topk: i64) i64 {
 /// One persistent CTA per SM. Each CTA needs the full 227 KiB of shared
 /// memory, so launching more CTAs than SMs (e.g. 160 on a 152-SM GB300)
 /// runs the surplus as a second wave and nearly doubles the GEMM time.
-fn persistentCtas() i64 {
+fn persistentCtas() u32 {
     const platform = zml.Compiler.current().platform;
-    if (platform.devices.len == 0) return 148;
-    const attribute = platform.devices[0].pjrt_desc.attribute(platform.pjrt_api, "core_count") orelse return 148;
-    return if (attribute.int64 > 0) attribute.int64 else 148;
+    return platform.coreCountPerDevice() orelse 148;
 }
 
 // TODO(Corentin): settle on groups/capacity.
@@ -184,7 +188,7 @@ pub fn forwardMxfp4(tokens: i64, hidden: i64, intermediate: i64, experts: i64, t
         .n = n,
         .k = hidden,
         .groups = routing.groups,
-        .persistent_ctas = persistentCtas(),
+        .persistent_ctas = @intCast(persistentCtas()),
         .epilogue = .swiglu_mxfp8,
         .routes = routes,
         .direct = direct,
@@ -207,14 +211,14 @@ pub fn forwardMxfp4(tokens: i64, hidden: i64, intermediate: i64, experts: i64, t
         .weight = a.w1,
         .schedule = routing.schedule,
         .input_quant = q1.q,
-        .weight_scale = a.s1.bitCast(.u8),
+        .weight_scale = a.s1,
         .input_scale = q1.s,
     }, routing.route_inverse, a.routing_weights.reshape(.{routes}));
     const down = mxfp4_persistent.downRows(down_cfg, .{
         .weight = a.w2,
         .schedule = routing.schedule,
         .input_quant = q2.q,
-        .weight_scale = a.s2.bitCast(.u8),
+        .weight_scale = a.s2,
         .input_scale = q2.s,
     }, routing.route_inverse);
     return reduce.topk(down, routing.route_map orelse routing.schedule, .{
@@ -252,9 +256,21 @@ pub const Nvfp4Inputs = struct {
 
 pub const Nvfp4Options = struct {
     swiglu_limit: ?f32 = null,
-    routing_weight_placement: zml.moe.RoutingWeightPlacement = .after_down,
+    routing_weight_placement: RoutingWeightPlacement = .after_down,
     /// GEMM tile N; null selects it from the batch size.
     tile_n: ?i64 = null,
+    /// Soft caps of the gate and up values, in place of the SwiGLU's clamp.
+    capped: ?nvfp4.CappedSwiglu = null,
+    /// Quantize activations row by row instead of with the calibrated `act1` and `act2`.
+    row_scaled: ?Nvfp4RowScaled = null,
+};
+
+/// NVFP4 activations without calibrated scales: each row takes a dynamic power-of-two
+/// scale, computed from its largest value, and each of its blocks the E4M3 scale
+/// `strategy` picks. See `nvfp4.quantizeRows`.
+pub const Nvfp4RowScaled = struct {
+    strategy: Nvfp4QuantizationStrategy,
+    activation: nvfp4.CappedSwiglu,
 };
 
 pub fn validateNvfp4Shapes(hidden: i64, intermediate: i64) void {
@@ -273,6 +289,7 @@ fn nvfp4TileN(tokens: i64, experts: i64, topk: i64) i64 {
 
 /// `[tokens, hidden]` BF16 output of the NVFP4 MoE layer.
 pub fn forwardNvfp4(tokens: i64, hidden: i64, intermediate: i64, experts: i64, topk: i64, a: Nvfp4Inputs, opts: Nvfp4Options) zml.Tensor {
+    if (opts.row_scaled) |row_scaled| return forwardNvfp4RowScaled(tokens, hidden, intermediate, experts, topk, a, opts, row_scaled);
     validateNvfp4Shapes(hidden, intermediate);
     const n = opts.tile_n orelse nvfp4TileN(tokens, experts, topk);
     const direct = isDirect(tokens);
@@ -288,11 +305,12 @@ pub fn forwardNvfp4(tokens: i64, hidden: i64, intermediate: i64, experts: i64, t
         .n = n,
         .k = hidden,
         .groups = routing.groups,
-        .persistent_ctas = persistentCtas(),
+        .persistent_ctas = @intCast(persistentCtas()),
         .epilogue = .swiglu_nvfp4,
         .routes = routes,
         .direct = direct,
         .swiglu_limit = opts.swiglu_limit,
+        .capped = opts.capped,
         .routing_weights = opts.routing_weight_placement == .before_down,
     };
     var down_cfg = up_cfg;
@@ -326,6 +344,86 @@ pub fn forwardNvfp4(tokens: i64, hidden: i64, intermediate: i64, experts: i64, t
         .input_scale = q2.s,
         .alpha = a.alpha2,
     }, routing.route_inverse, weights);
+    return reduce.topk(down, route_map, .{
+        .tokens = tokens,
+        .hidden = hidden,
+        .topk = topk,
+        .columns_per_cta = reduce.columnsPerCta(tokens, hidden),
+    });
+}
+
+/// `forwardNvfp4` with activations quantized row by row. The gate/up GEMM stores BF16
+/// rows in route order; one kernel activates, weights and quantizes them for the down
+/// GEMM, whose output takes the row scales through its routing-weight operand.
+/// `a.w2` and `a.s2` hold the down projection padded along K to whole K tiles.
+fn forwardNvfp4RowScaled(tokens: i64, hidden: i64, intermediate: i64, experts: i64, topk: i64, a: Nvfp4Inputs, opts: Nvfp4Options, row_scaled: Nvfp4RowScaled) zml.Tensor {
+    const padded_intermediate = a.w2.dim(2) * 2;
+    validateNvfp4Shapes(hidden, padded_intermediate);
+    stdx.debug.assert(padded_intermediate >= intermediate and @rem(intermediate, 16) == 0, "cute NVFP4 backend expects the down projection padded from {} values, got {}", .{ intermediate, padded_intermediate });
+    const n = opts.tile_n orelse nvfp4TileN(tokens, experts, topk);
+    const direct = isDirect(tokens);
+    const routes = tokens * topk;
+    const flat_ids = a.ids.convert(.i32).reshape(.{routes});
+    const routing = route(tokens, experts, topk, n, direct, a.ids);
+    const route_map = routing.route_map orelse flat_ids;
+    const weights = a.routing_weights.convert(.f32).reshape(.{routes});
+    const before_down = opts.routing_weight_placement == .before_down;
+
+    const up_cfg: nvfp4_persistent.Config = .{
+        .experts = experts,
+        .m = 2 * intermediate,
+        .n = n,
+        .k = hidden,
+        .groups = routing.groups,
+        .persistent_ctas = @intCast(persistentCtas()),
+        .epilogue = .route_rows,
+        .routes = routes,
+        .direct = direct,
+    };
+    var down_cfg = up_cfg;
+    down_cfg.m = hidden;
+    down_cfg.k = padded_intermediate;
+    down_cfg.routing_weights = true;
+
+    const q1 = nvfp4.quantizeRows(a.x, route_map, flat_ids, null, null, .{
+        .rows = tokens,
+        .width = hidden,
+        .topk = topk,
+        .group_size = up_cfg.groupRows(),
+        .capacity = routing.groups,
+        .direct = direct,
+        .strategy = row_scaled.strategy,
+    });
+    const up = nvfp4_persistent.downRows(up_cfg, .{
+        .weight = a.w1,
+        .schedule = routing.schedule,
+        .input_quant = q1.q,
+        .weight_scale = a.s1.bitCast(.u8),
+        .input_scale = q1.s,
+        .alpha = a.alpha1,
+    }, routing.route_inverse, weights);
+    // Each route's row takes the scale of its token's input row before the activation.
+    const q2 = nvfp4.quantizeRows(up, route_map, flat_ids, q1.row_scale, if (before_down) weights else null, .{
+        .rows = routes,
+        .width = padded_intermediate,
+        .input_width = intermediate,
+        .topk = 1,
+        .group_size = down_cfg.groupRows(),
+        .capacity = routing.groups,
+        .direct = direct,
+        .strategy = row_scaled.strategy,
+        .activation = row_scaled.activation,
+        .pre_scale_rows = topk,
+        .weights = before_down,
+    });
+    const down = nvfp4_persistent.downRows(down_cfg, .{
+        .weight = a.w2,
+        .schedule = routing.schedule,
+        .input_quant = q2.q,
+        .weight_scale = a.s2.bitCast(.u8),
+        .input_scale = q2.s,
+        .alpha = a.alpha2,
+    }, routing.route_inverse, if (before_down) q2.row_scale else q2.row_scale.mul(weights));
     return reduce.topk(down, route_map, .{
         .tokens = tokens,
         .hidden = hidden,

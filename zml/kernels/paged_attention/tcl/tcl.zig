@@ -3,14 +3,13 @@
 //! `Repro:` files are in the reproducer repository, platform/furiosa.
 const std = @import("std");
 
-const stdx = @import("stdx");
 const builder = @import("dsl/tcl/builder");
+const stdx = @import("stdx");
 
-const zml = @import("../../../zml.zig");
+const zml = @import("zml/core");
 const Tensor = zml.Tensor;
 const tcl = zml.kernel.tcl;
-const paged_attention = @import("../paged_attention.zig");
-const triton = @import("../triton/triton.zig");
+const AttentionOptions = @import("zml/kernels/paged_attention/options").AttentionOptions;
 
 /// WORKAROUND (TCC 2026.5.0b0): flash decode with 8192-key chunks fails to
 /// lower, so decode chunks hold 4096 keys. Repro: repro_flash_decode_8k_chunks.py.
@@ -44,12 +43,54 @@ pub const Plan = struct {
 pub var calibration_plan: ?Plan = null;
 
 pub const paged = struct {
-    pub const Options = triton.paged.Options;
-    pub const Parameters = triton.paged.Parameters;
+    pub const Options = struct {
+        batch_size: usize,
+        max_num_pages: usize,
+        max_seqlen_q: usize,
+        is_prefill: bool,
+
+        pub fn isPrefill(self: Options) bool {
+            return self.is_prefill;
+        }
+
+        pub fn maxNumPages(self: Options) usize {
+            return self.max_num_pages;
+        }
+    };
+
+    pub const Parameters = struct {
+        block_table: Tensor,
+        seq_lens: Tensor,
+        query_start_len: Tensor,
+        options_: Options,
+
+        pub fn init(options_: Options) Parameters {
+            return .{
+                .block_table = .init(.{ .b = options_.batch_size, .p = options_.max_num_pages }, .i32),
+                .seq_lens = .init(.{ .b = options_.batch_size }, .i32),
+                .query_start_len = .init(.{ .b = options_.batch_size + 1 }, .i32),
+                .options_ = options_,
+            };
+        }
+
+        pub fn allocationSize(self: Parameters) usize {
+            var allocation_size: usize = 0;
+
+            allocation_size += self.block_table.byteSize();
+            allocation_size += self.seq_lens.byteSize();
+            allocation_size += self.query_start_len.byteSize();
+
+            return allocation_size;
+        }
+
+        pub fn options(self: Parameters) Options {
+            return self.options_;
+        }
+    };
 
     /// `q` is `{.b = tokens, .hkv, .hg, .hd}`, the caches `{.page, .k_chunk, .hkv, .hd}`.
     /// Sinks are one logit per query head.
-    pub fn pagedAttention(parameters: Parameters, q: Tensor, k_cache: Tensor, v_cache: Tensor, opts: paged_attention.AttentionOptions) Tensor {
+    pub fn pagedAttention(parameters: Parameters, q: Tensor, k_cache: Tensor, v_cache: Tensor, opts: AttentionOptions) Tensor {
         if (opts.mask == .indices) @panic("Sparse attention masks are not supported by TCL paged attention");
         stdx.debug.assert(q.rank() == 4 and k_cache.rank() == 4 and v_cache.rank() == 4 and k_cache.shape().eqlDims(v_cache.shape()), "TCL attention requires matching rank-four split K/V caches", .{});
         stdx.debug.assert(q.dtype().isFloat() and k_cache.dtype().isFloat() and v_cache.dtype().isFloat(), "TCL attention requires floating-point queries and caches", .{});
@@ -67,23 +108,10 @@ pub const paged = struct {
         const last_pe = attributes.get("pe_end");
         stdx.debug.assert(first_pe != null and first_pe.? == .int64 and first_pe.?.int64 == 0 and
             last_pe != null and last_pe.? == .int64 and last_pe.?.int64 == 7, "TCL attention requires a complete 8-PE RNGD chip", .{});
-        if (compiler.meshes[0].numDevices() > 1) return zml.ops.manualComputation(Shard.body, .{ .parameters = parameters, .q = q, .k_cache = k_cache, .v_cache = v_cache, .opts = opts }, q.shape());
         return attend(parameters, q, k_cache, v_cache, opts);
     }
 
-    const Shard = struct {
-        parameters: Parameters,
-        q: Tensor,
-        k_cache: Tensor,
-        v_cache: Tensor,
-        opts: paged_attention.AttentionOptions,
-
-        fn body(self: Shard, _: zml.Shape) Tensor {
-            return attend(self.parameters, self.q, self.k_cache, self.v_cache, self.opts);
-        }
-    };
-
-    fn attend(parameters: Parameters, q: Tensor, k_cache: Tensor, v_cache: Tensor, opts: paged_attention.AttentionOptions) Tensor {
+    fn attend(parameters: Parameters, q: Tensor, k_cache: Tensor, v_cache: Tensor, opts: AttentionOptions) Tensor {
         if (q.dim(.b) == 0) return Tensor.zeroes(q.shape());
         const page = k_cache.dim(.k_chunk);
         // WORKAROUND (TCC 2026.5.0b0): no DPE tactic for 32-key attention, so pad to
@@ -1664,11 +1692,11 @@ fn runCases(comptime max_pages: usize, comptime num_pages: usize, cases: []const
         const params: paged.Parameters = .init(.{ .batch_size = batch, .max_num_pages = max_pages, .max_seqlen_q = 128, .is_prefill = case.prefill });
         const q_t: Tensor = .init(.{ .b = tokens, .hkv = hkv, .hg = g, .hd = d }, dims.dtype);
         const Mod = struct {
-            pub fn forward(p: paged.Parameters, q: Tensor, k: Tensor, v: Tensor, opts: paged_attention.AttentionOptions) Tensor {
+            pub fn forward(p: paged.Parameters, q: Tensor, k: Tensor, v: Tensor, opts: AttentionOptions) Tensor {
                 return paged.pagedAttention(p, q, k, v, opts);
             }
         };
-        const opts: paged_attention.AttentionOptions = .{
+        const opts: AttentionOptions = .{
             .mask = .{ .standard = .{
                 .causal = case.opts.is_causal,
                 .sliding_window = if (case.opts.sliding_window > 0) @intCast(case.opts.sliding_window) else null,
@@ -1742,11 +1770,11 @@ fn runCases(comptime max_pages: usize, comptime num_pages: usize, cases: []const
             .query_start_len = try .fromBytes(io, platform, params.query_start_len.shape(), std.mem.sliceAsBytes(&starts)),
         };
         defer zml.Buffer.deinitAll(paged.Parameters, &bp);
-        var opts_d: zml.Bufferized(paged_attention.AttentionOptions) = .{
+        var opts_d: zml.Bufferized(AttentionOptions) = .{
             .mask = .{ .standard = {} },
             .sink = if (case.opts.sink) |s| try .fromBytes(io, platform, opts.sink.?.shape(), std.mem.sliceAsBytes(s)) else null,
         };
-        defer zml.Buffer.deinitAll(paged_attention.AttentionOptions, &opts_d);
+        defer zml.Buffer.deinitAll(AttentionOptions, &opts_d);
         var result = try exe.eval(allocator, io, .{ bp, bq, bk, bv, opts_d });
         defer result.deinit();
         const host = try result.toSliceAlloc(allocator, io);

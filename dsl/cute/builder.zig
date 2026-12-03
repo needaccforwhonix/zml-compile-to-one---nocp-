@@ -16,6 +16,49 @@ const vector = @import("mlir/dialects/vector");
 const mlir = @import("mlir");
 const stdx = @import("stdx");
 
+/// `CUtensorMapDataType`.
+pub const TensorMapDataType = enum(u32) {
+    uint8 = 0,
+    uint16 = 1,
+    uint32 = 2,
+    int32 = 3,
+    uint64 = 4,
+    int64 = 5,
+    float16 = 6,
+    float32 = 7,
+    float64 = 8,
+    bfloat16 = 9,
+    float32_ftz = 10,
+    tfloat32 = 11,
+    tfloat32_ftz = 12,
+    @"16u4_align8b" = 13,
+    @"16u4_align16b" = 14,
+    @"16u6_align16b" = 15,
+};
+
+/// `CUtensorMapSwizzle`.
+pub const TensorMapSwizzle = enum(u32) { none = 0, @"32b" = 1, @"64b" = 2, @"128b" = 3, @"128b_atom_32b" = 4 };
+/// `CUtensorMapL2promotion`.
+pub const TensorMapL2Promotion = enum(u32) { none = 0, @"64b" = 1, @"128b" = 2, @"256b" = 3 };
+/// `CUtensorMapInterleave`.
+pub const TensorMapInterleave = enum(u32) { none = 0, @"16b" = 1, @"32b" = 2 };
+/// `CUtensorMapFloatOOBfill`.
+pub const TensorMapOobFill = enum(u32) { none = 0, nan_request_zero_fma = 1 };
+
+pub const TensorMapSpec = struct {
+    data_type: TensorMapDataType,
+    rank: u32,
+    global_dims: [5]u64 = @splat(1),
+    /// Byte strides of dimensions 1..rank-1.
+    global_strides: [4]u64 = @splat(0),
+    box_dims: [5]u32 = @splat(1),
+    element_strides: [5]u32 = @splat(1),
+    interleave: TensorMapInterleave = .none,
+    swizzle: TensorMapSwizzle,
+    l2_promotion: TensorMapL2Promotion = .none,
+    oob_fill: TensorMapOobFill = .none,
+};
+
 const dtypes = @import("dtype.zig");
 pub const DType = dtypes.DType;
 const isFloatDtype = dtypes.isFloatDtype;
@@ -582,6 +625,132 @@ pub const Tcgen05InstrDesc = struct {
     }
 };
 
+/// The kinds of block-scaled `tcgen05.mma`, each with its scale-vector size
+/// (`.block_scale.blockN`): `kind::mxf4nvf4` takes either.
+pub const Tcgen05BlockScaledKind = enum {
+    /// `kind::mxf8f6f4`: E4M3, E5M2 or E2M1 inputs, UE8M0 scales every 32
+    /// elements, K = 32.
+    mxf8f6f4,
+    /// `kind::mxf4.block32`: E2M1 inputs, UE8M0 scales every 32 elements, K = 64.
+    mxf4,
+    /// `kind::mxf4nvf4.block16`: E2M1 inputs, UE4M3 or UE8M0 scales every 16
+    /// elements, K = 64.
+    mxf4nvf4_block16,
+    /// `kind::mxf4nvf4.block32`: E2M1 inputs, UE8M0 scales every 32 elements, K = 64.
+    mxf4nvf4_block32,
+
+    fn mmaKind(self: Tcgen05BlockScaledKind) nvvm.Tcgen05MmaKind {
+        return switch (self) {
+            .mxf8f6f4 => .mxf8f6f4,
+            .mxf4 => .mxf4,
+            .mxf4nvf4_block16, .mxf4nvf4_block32 => .mxf4nvf4,
+        };
+    }
+
+    /// The `blockN` the PTX names; `kind::mxf8f6f4` has only its default.
+    fn blockScale(self: Tcgen05BlockScaledKind) ?nvvm.ops.Tcgen05MMABlockScale {
+        return switch (self) {
+            .mxf8f6f4 => null,
+            .mxf4, .mxf4nvf4_block32 => .block32,
+            .mxf4nvf4_block16 => .block16,
+        };
+    }
+};
+
+/// Block-scaled SM100 instruction descriptor, Python's `Tcgen05MxInstrDesc`
+/// (`kind::mxf8f6f4`) and `Tcgen05MxOmmaInstrDesc` (`kind::mxf4`,
+/// `kind::mxf4nvf4`): the MMA kind selects the input encodings.
+pub const Tcgen05MxInstrDesc = struct {
+    pub const Options = struct {
+        /// The `kind` of the MMA that will use the descriptor.
+        kind: Tcgen05BlockScaledKind,
+        a_dtype: DType,
+        b_dtype: DType,
+        /// `.f8e8m0fnu` (UE8M0), or `.f8e4m3fn` (UE4M3) for `.mxf4nvf4_block16`.
+        scale_dtype: DType,
+        /// 128, or 256 for a CTA pair.
+        m_dim: u16,
+        n_dim: u16,
+        /// The byte of each 32-bit TMEM scale-factor column holding the
+        /// MMA's first scale (K = 64 over 32-element blocks reads 2 bytes).
+        a_sf_id: u2,
+        b_sf_id: u2,
+        a_major: OperandMajorMode = .k,
+        b_major: OperandMajorMode = .k,
+        a_negate: bool = false,
+        b_negate: bool = false,
+    };
+
+    pub fn build(comptime opts: Options) u32 {
+        if (opts.m_dim != 128 and opts.m_dim != 256) @compileError("block-scaled tcgen05 MMA takes M = 128, or 256 for a CTA pair");
+        if (opts.n_dim < 8 or opts.n_dim > 256 or opts.n_dim % 8 != 0) @compileError("block-scaled tcgen05 MMA takes N a multiple of 8 in [8, 256]");
+        const scale_format: u32 = switch (opts.scale_dtype) {
+            .f8e4m3fn => if (opts.kind == .mxf4nvf4_block16) 0 else @compileError("UE4M3 scales need kind::mxf4nvf4.block16"),
+            .f8e8m0fnu => 1,
+            else => @compileError("block-scaled tcgen05 MMA scales are UE8M0 or UE4M3"),
+        };
+        return (@as(u32, opts.b_sf_id) << 4) |
+            (inputFormat(opts.kind, opts.a_dtype) << 7) | (inputFormat(opts.kind, opts.b_dtype) << 10) |
+            (@as(u32, @intFromBool(opts.a_negate)) << 13) |
+            (@as(u32, @intFromBool(opts.b_negate)) << 14) |
+            (@as(u32, @backingInt(opts.a_major)) << 15) |
+            (@as(u32, @backingInt(opts.b_major)) << 16) |
+            (@as(u32, opts.n_dim >> 3) << 17) | (scale_format << 23) |
+            (@as(u32, opts.m_dim >> 7) << 27) | (@as(u32, opts.a_sf_id) << 29);
+    }
+
+    fn inputFormat(comptime kind: Tcgen05BlockScaledKind, comptime dtype: DType) u32 {
+        return switch (kind) {
+            .mxf8f6f4 => switch (dtype) {
+                .f8e4m3fn => 0,
+                .f8e5m2 => 1,
+                .f4e2m1fn => 5,
+                else => @compileError("kind::mxf8f6f4 takes E4M3, E5M2 or E2M1 inputs"),
+            },
+            .mxf4, .mxf4nvf4_block16, .mxf4nvf4_block32 => switch (dtype) {
+                .f4e2m1fn => 1,
+                else => @compileError("kind::mxf4 and kind::mxf4nvf4 take E2M1 inputs"),
+            },
+        };
+    }
+};
+
+/// `tcgen05.cp` operations, a shape with its warp multicast, named after
+/// Python's `tcgen05.Cp*Op`: the PTX ties each shape to its multicasts.
+pub const Tcgen05CpOp = enum {
+    /// `.128x256b`
+    @"128x256b",
+    /// `.4x256b`
+    @"4x256b",
+    /// `.128x128b`
+    @"128x128b",
+    /// `.64x128b.warpx2::02_13`
+    @"2x64x128b_0213",
+    /// `.64x128b.warpx2::01_23`
+    @"2x64x128b_0123",
+    /// `.32x128b.warpx4`
+    @"4x32x128b",
+
+    fn shape(self: Tcgen05CpOp) nvvm.ops.Tcgen05CpShape {
+        return switch (self) {
+            .@"128x256b" => .shape_128x256b,
+            .@"4x256b" => .shape_4x256b,
+            .@"128x128b" => .shape_128x128b,
+            .@"2x64x128b_0213", .@"2x64x128b_0123" => .shape_64x128b,
+            .@"4x32x128b" => .shape_32x128b,
+        };
+    }
+
+    fn multicast(self: Tcgen05CpOp) ?nvvm.ops.Tcgen05CpMulticast {
+        return switch (self) {
+            .@"128x256b", .@"4x256b", .@"128x128b" => null,
+            .@"2x64x128b_0213" => .warpx2_02_13,
+            .@"2x64x128b_0123" => .warpx2_01_23,
+            .@"4x32x128b" => .warpx4,
+        };
+    }
+};
+
 /// Typed description of a non-multicast tiled TMA atom: the element type,
 /// bits moved per copy, basis of one box, and coordinate layout of the tensor.
 pub const TmaConfig = struct {
@@ -622,32 +791,35 @@ pub const BlockScaledMmaConfig = struct {
         /// NVFP4 x NVFP4: E4M3 scales every 16 elements, K = 64 (PTX
         /// `kind::mxf4nvf4.block16`).
         nvfp4_nvfp4,
+        /// MXFP4 x MXFP4: E8M0 scales every 32 elements, K = 64 (PTX
+        /// `kind::mxf4`, Python's `MmaMXF4Op`).
+        mxfp4_mxfp4,
     };
 
     pub fn k(self: BlockScaledMmaConfig) u16 {
         return switch (self.kind) {
             .mxfp4_mxfp8 => 32,
-            .nvfp4_nvfp4 => 64,
+            .nvfp4_nvfp4, .mxfp4_mxfp4 => 64,
         };
     }
 
     fn bType(self: BlockScaledMmaConfig) DType {
         return switch (self.kind) {
             .mxfp4_mxfp8 => .f8e4m3fn,
-            .nvfp4_nvfp4 => .f4e2m1fn,
+            .nvfp4_nvfp4, .mxfp4_mxfp4 => .f4e2m1fn,
         };
     }
 
     fn scaleType(self: BlockScaledMmaConfig) DType {
         return switch (self.kind) {
-            .mxfp4_mxfp8 => .f8e8m0fnu,
+            .mxfp4_mxfp8, .mxfp4_mxfp4 => .f8e8m0fnu,
             .nvfp4_nvfp4 => .f8e4m3fn,
         };
     }
 
     fn vecSize(self: BlockScaledMmaConfig) u8 {
         return switch (self.kind) {
-            .mxfp4_mxfp8 => 32,
+            .mxfp4_mxfp8, .mxfp4_mxfp4 => 32,
             .nvfp4_nvfp4 => 16,
         };
     }
@@ -715,6 +887,7 @@ pub const ArgSpec = struct {
     pub const MlirTypeSpec = struct {
         type_: *const mlir.Type,
         grid_constant: bool = false,
+        cuda_grid_constant: bool = false,
     };
 
     pub const TensorSpec = struct {
@@ -823,6 +996,7 @@ pub const Builder = struct {
                 .mlir_type => .{ .mlir_type = .{
                     .type_ = inner.type_,
                     .grid_constant = if (@hasField(@TypeOf(inner), "grid_constant")) inner.grid_constant else false,
+                    .cuda_grid_constant = if (@hasField(@TypeOf(inner), "cuda_grid_constant")) inner.cuda_grid_constant else false,
                 } },
             } };
         }
@@ -849,7 +1023,7 @@ pub const Builder = struct {
         return @Struct(.auto, null, &names, &types, &@splat(.{}));
     }
 
-    fn declareArgsLow(self: *Builder, args: []const ArgSpec) FinishError!void {
+    pub fn declareArgsLow(self: *Builder, args: []const ArgSpec) FinishError!void {
         std.debug.assert(self.entry_block == null);
         const ctx = self.ctx;
         const scratch = self.arena.allocator();
@@ -871,7 +1045,7 @@ pub const Builder = struct {
         var any_arg_attr = false;
         for (arg_attrs, args) |*attr, a| {
             attr.* = switch (a.kind) {
-                .mlir_type => |typed| if (typed.grid_constant) .dict(ctx, &.{cute_nvgpu.gridConstant(ctx)}) else empty_dict,
+                .mlir_type => |typed| if (typed.cuda_grid_constant) .dict(ctx, &.{.named(ctx, "cuda.grid_constant", .unit(ctx))}) else if (typed.grid_constant) .dict(ctx, &.{cute_nvgpu.gridConstant(ctx)}) else empty_dict,
                 else => empty_dict,
             };
             if (attr.* != empty_dict) any_arg_attr = true;
@@ -1018,6 +1192,13 @@ pub const Builder = struct {
         function.setAttribute(attribute);
     }
 
+    /// Python's `LaunchConfig.min_blocks_per_mp` (`nvvm.minctasm`) for the
+    /// current kernel: CTAs that must fit on one SM at once, which caps the
+    /// registers a thread may use.
+    pub fn setMinBlocksPerMp(self: *Builder, ctas: i32) void {
+        self.setFunctionAttribute(nvvm.minctasm(self.ctx, ctas));
+    }
+
     // ==================== cuda host launch ====================
 
     /// `@kernels::@<kernel_name>`, a kernel of the nested GPU module.
@@ -1079,6 +1260,75 @@ pub const Builder = struct {
             .inputs = values,
             .callee = self.kernelSymbol(kernel_name),
             .assume_kernel_attr = cuda.assumeKernelAttr(self.ctx, true),
+            .location = self.loc(),
+        }));
+    }
+
+    /// `!cuda.tensor_map`: the kernel argument type of an explicitly encoded map.
+    pub fn tensorMapType(self: *Builder) *const mlir.Type {
+        return (cuda.ops.TensorMapType.get(self.ctx, .{}) catch unreachable).type_();
+    }
+
+    /// A host stack array of `values` (u64 -> i64 slots, u32 -> i32 slots): a `cuuint64_t*` /
+    /// `cuuint32_t*` argument of `cuTensorMapEncodeTiled`.
+    fn tensorMapHostArray(self: *Builder, comptime T: type, values: []const T) Value {
+        const ctx = self.ctx;
+        const elem: *const mlir.Type = if (T == u64) .int(ctx, .i64) else .int(ctx, .i32);
+        const ptr_type = llvm.pointerType(ctx, llvm.NVPTXAddressSpace.generic);
+        const array = self.emit(mlir.Operation.make(ctx, "llvm.alloca", .{
+            .operands = .{ .flat = &.{self.constant(.i32, @as(i32, @intCast(@max(values.len, 1)))).inner} },
+            .results = .{ .flat = &.{ptr_type} },
+            .attributes = &.{ .named(ctx, "elem_type", .typeAttr(elem)), .named(ctx, "alignment", .int(ctx, .i64, 8)) },
+            .location = self.loc(),
+        }));
+        for (values, 0..) |v, i| {
+            const slot = self.emit(mlir.Operation.make(ctx, "llvm.getelementptr", .{
+                .operands = .{ .flat = &.{array.inner} },
+                .results = .{ .flat = &.{ptr_type} },
+                .attributes = &.{ .named(ctx, "elem_type", .typeAttr(elem)), .named(ctx, "rawConstantIndices", .denseArray(ctx, .i32, &[_]i32{@intCast(i)})) },
+                .location = self.loc(),
+            }));
+            const value = if (T == u64) self.constant(.i64, @as(i64, @intCast(v))) else self.constant(.i32, @as(i32, @intCast(v)));
+            self.emitVoid(llvm.store(ctx, value.inner, slot.inner, .{ .alignment = @sizeOf(T) }, self.loc()));
+        }
+        return array;
+    }
+
+    /// Encode a tiled map in a host function and return both the map and CUDA status.
+    /// The caller supplies the final device address and handles the returned status.
+    pub fn encodeTensorMap(self: *Builder, spec: TensorMapSpec, address: Value) struct { map: Value, result: Value } {
+        const ctx = self.ctx;
+        // The `cuda` dialect's address operand is a `ptr` dialect pointer, which zml does not register.
+        ctx.setAllowUnregisteredDialects(true);
+        const addr = self.emit(cuda.cast(ctx, (mlir.Type.parse(self.ctx, "!ptr.ptr<#ptr.generic_space>") catch @panic("invalid tensor-map IR")), address.inner, self.loc()));
+        const results = self.emitResults(2, cuda.ops.tensor_map_encode_tiled(
+            ctx,
+            self.constant(.i32, @as(i32, @intCast(@backingInt(spec.data_type)))).inner,
+            self.constant(.i32, @as(i32, @intCast(spec.rank))).inner,
+            addr.inner,
+            self.tensorMapHostArray(u64, spec.global_dims[0..spec.rank]).inner,
+            self.tensorMapHostArray(u64, spec.global_strides[0 .. spec.rank - 1]).inner,
+            self.tensorMapHostArray(u32, spec.box_dims[0..spec.rank]).inner,
+            self.tensorMapHostArray(u32, spec.element_strides[0..spec.rank]).inner,
+            self.constant(.i32, @as(i32, @intCast(@backingInt(spec.interleave)))).inner,
+            self.constant(.i32, @as(i32, @intCast(@backingInt(spec.swizzle)))).inner,
+            self.constant(.i32, @as(i32, @intCast(@backingInt(spec.l2_promotion)))).inner,
+            self.constant(.i32, @as(i32, @intCast(@backingInt(spec.oob_fill)))).inner,
+            cuda.resultType(ctx),
+            self.tensorMapType(),
+            self.loc(),
+        ));
+        return .{ .map = results[1], .result = results[0] };
+    }
+
+    /// Device side: the generic address (i64) of the `!cuda.tensor_map` kernel argument `arg`
+    /// (`&tensor_map` for a `__grid_constant__` parameter).
+    pub fn tensorMapAddress(self: *Builder, descriptor: Value) Value {
+        const ctx = self.ctx;
+        const llvm_ptr = self.emit(cuda.cast(ctx, llvm.pointerType(ctx, llvm.NVPTXAddressSpace.generic), descriptor.inner, self.loc()));
+        return self.emit(mlir.Operation.make(ctx, "llvm.ptrtoint", .{
+            .operands = .{ .flat = &.{llvm_ptr.inner} },
+            .results = .{ .flat = &.{DType.i64.toMlir(ctx)} },
             .location = self.loc(),
         }));
     }
@@ -1696,6 +1946,16 @@ pub const Builder = struct {
         return .{ .inner = result.inner, .kernel = self };
     }
 
+    /// One compiler-visible storage object of `bytes` bytes, as the `i32`
+    /// shared-memory address the raw-address primitives take: the shared
+    /// memory of a kernel that lays it out by hand.
+    pub fn allocSmemStorageAddress(self: *Builder, bytes: i64, alignment: u64) Value {
+        const field = std.fmt.allocPrint(self.arena.allocator(), "storage:{d}:0", .{bytes}) catch @panic("OOM");
+        const storage = self.allocSmemStorage(.i8, alignment, self.layoutType(self.layoutSpec(.{bytes}, .{1})), 0, &.{field});
+        const base = self.getIter(storage, self.ptrTy(.i8, .smem, alignment) catch @panic("invalid shared-memory pointer"));
+        return self.ptrToInt(base, .i32);
+    }
+
     /// Allocate a register-memory tensor whose layout is represented by a
     /// normal CuTe layout value.
     pub fn allocRmem(self: *Builder, dtype: DType, alignment: u64, layout: anytype) View {
@@ -1717,18 +1977,25 @@ pub const Builder = struct {
 
     /// `projection`, like Python's `proj`, selects the modes of `tile` that
     /// apply, such as `b.expr(.{ 1, AlgebraToken.all, 1 })`.
-    pub fn localTile(self: *Builder, input: anytype, tile: anytype, coord: anytype, result_type: *const mlir.Type, projection: ?AlgebraExpr) View {
+    pub fn localTile(self: *Builder, input: anytype, tile: anytype, coord: anytype, result_type: ?*const mlir.Type, projection: ?AlgebraExpr) View {
+        if (result_type == null) return self.inferView("cute.local_tile", &.{ self.asValue(input).inner, self.asValue(tile).inner, if (@TypeOf(coord) == View) coord.inner else self.makeCoord(coord) }, if (projection) |p| &.{.named(self.ctx, "proj", self.algebraAttr(cute_ir.CoordAttr, p).attribute())} else &.{});
         const coord_value = if (@TypeOf(coord) == View) coord.inner else self.makeCoord(coord);
         const result = self.emit(cute_ir.local_tile(
             self.ctx,
             self.asValue(input).inner,
             self.asValue(tile).inner,
             coord_value,
-            result_type,
+            result_type.?,
             .{ .proj = if (projection) |p| self.algebraAttr(cute_ir.CoordAttr, p).attribute() else null },
             self.loc(),
         ));
         return .{ .inner = result.inner, .kernel = self };
+    }
+
+    // A null result type on the algebra operations below requests dialect inference.
+    fn inferView(self: *Builder, name: []const u8, operands: []const *const mlir.Value, attrs: []const mlir.NamedAttribute) View {
+        const value = self.emit(mlir.Operation.make(self.ctx, name, .{ .operands = .{ .flat = operands }, .attributes = attrs, .result_type_inference = true, .location = self.loc() }));
+        return .{ .inner = value.inner, .kernel = self };
     }
 
     pub fn localPartition(self: *Builder, input: anytype, tiler: anytype, index: anytype, result_type: *const mlir.Type) View {
@@ -1743,12 +2010,13 @@ pub const Builder = struct {
         return .{ .inner = result.inner, .kernel = self };
     }
 
-    pub fn slice(self: *Builder, input: anytype, coord: anytype, result_type: *const mlir.Type) View {
+    pub fn slice(self: *Builder, input: anytype, coord: anytype, result_type: ?*const mlir.Type) View {
+        if (result_type == null) return self.inferView("cute.slice", &.{ self.asValue(input).inner, self.makeCoord(coord) }, &.{});
         const result = self.emit(cute_ir.slice(
             self.ctx,
             self.asValue(input).inner,
             self.makeCoord(coord),
-            result_type,
+            result_type.?,
             self.loc(),
         ));
         return .{ .inner = result.inner, .kernel = self };
@@ -1767,13 +2035,17 @@ pub const Builder = struct {
             (cute_ir.MemRefType.get(self.ctx, .{ .ptr = memref.ptr_(), .layout = layout_value.type_() }) catch @panic("invalid regrouped memref")).type_()
         else if (input_type.isA(cute_ir.CoordTensorType)) |coords|
             (cute_ir.CoordTensorType.get(self.ctx, .{ .arithTuple = coords.arithTuple(), .layout = layout_value.type_() }) catch @panic("invalid regrouped coordinate tensor")).type_()
+        else if (input_type.isA(cute_nvgpu.SmemDescViewType)) |desc|
+            (cute_nvgpu.SmemDescViewType.get(self.ctx, .{ .desc = desc.desc(), .layout = layout_value.type_().isA(cute_ir.LayoutType).?.attr() }) catch @panic("invalid regrouped descriptor")).type_()
         else
-            std.debug.panic("withLayout: expected memref or coordinate tensor, got {f}", .{input_type});
+            std.debug.panic("withLayout: expected memref, coordinate tensor or shared-memory descriptor view, got {f}", .{input_type});
 
         const iterator_type: *const mlir.Type = if (input_type.isA(cute_ir.MemRefType)) |memref|
             memref.ptr_()
         else if (input_type.isA(cute_ir.CoordTensorType)) |coords|
             (cute_ir.ArithTupleIteratorType.get(self.ctx, .{ .arithTuple = coords.arithTuple() }) catch @panic("invalid arithmetic tuple iterator")).type_()
+        else if (input_type.isA(cute_nvgpu.SmemDescViewType)) |desc|
+            desc.desc()
         else
             unreachable;
         const iterator = self.emit(cute_ir.get_iter(self.ctx, value.inner, iterator_type, self.loc()));
@@ -1781,11 +2053,12 @@ pub const Builder = struct {
         return .{ .inner = result.inner, .kernel = self };
     }
 
-    pub fn groupModes(self: *Builder, input: anytype, begin: u32, end: u32, result_type: *const mlir.Type) View {
+    pub fn groupModes(self: *Builder, input: anytype, begin: u32, end: u32, result_type: ?*const mlir.Type) View {
+        if (result_type == null) return self.inferView("cute.group_modes", &.{self.asValue(input).inner}, &.{ .named(self.ctx, "begin", .int(self.ctx, .i32, begin)), .named(self.ctx, "end", .int(self.ctx, .i32, end)) });
         const result = self.emit(cute_ir.group_modes(
             self.ctx,
             self.asValue(input).inner,
-            result_type,
+            result_type.?,
             .int(self.ctx, .i32, begin),
             .int(self.ctx, .i32, end),
             self.loc(),
@@ -1804,12 +2077,13 @@ pub const Builder = struct {
         return .{ .inner = result.inner, .kernel = self };
     }
 
-    pub fn flatDivide(self: *Builder, input: anytype, tiler: anytype, result_type: *const mlir.Type) View {
+    pub fn flatDivide(self: *Builder, input: anytype, tiler: anytype, result_type: ?*const mlir.Type) View {
+        if (result_type == null) return self.inferView("cute.flat_divide", &.{ self.asValue(input).inner, self.asValue(tiler).inner }, &.{});
         const result = self.emit(cute_ir.flat_divide(
             self.ctx,
             self.asValue(input).inner,
             self.asValue(tiler).inner,
-            result_type,
+            result_type.?,
             self.loc(),
         ));
         return .{ .inner = result.inner, .kernel = self };
@@ -1826,39 +2100,44 @@ pub const Builder = struct {
         return .{ .inner = result.inner, .kernel = self };
     }
 
-    pub fn filterZeros(self: *Builder, input: anytype, target_profile: ?View, result_type: *const mlir.Type) View {
+    pub fn filterZeros(self: *Builder, input: anytype, target_profile: ?View, result_type: ?*const mlir.Type) View {
+        if (result_type == null) return self.inferView("cute.filter_zeros", if (target_profile) |target| &.{ self.asValue(input).inner, target.inner } else &.{self.asValue(input).inner}, &.{});
         const result = self.emit(cute_ir.filter_zeros(
             self.ctx,
             self.asValue(input).inner,
-            result_type,
+            result_type.?,
             .{ .target_profile = if (target_profile) |target| target.inner else null },
             self.loc(),
         ));
         return .{ .inner = result.inner, .kernel = self };
     }
 
-    pub fn getLayout(self: *Builder, input: anytype, result_type: *const mlir.Type) View {
-        const result = self.emit(cute_ir.get_layout(self.ctx, self.asValue(input).inner, result_type, self.loc()));
+    pub fn getLayout(self: *Builder, input: anytype, result_type: ?*const mlir.Type) View {
+        if (result_type == null) return self.inferView("cute.get_layout", &.{self.asValue(input).inner}, &.{});
+        const result = self.emit(cute_ir.get_layout(self.ctx, self.asValue(input).inner, result_type.?, self.loc()));
         return .{ .inner = result.inner, .kernel = self };
     }
 
     /// `cute.get_iter`: the iterator of `input`, of type `result_type`.
-    pub fn getIter(self: *Builder, input: anytype, result_type: *const mlir.Type) View {
-        const result = self.emit(cute_ir.get_iter(self.ctx, self.asValue(input).inner, result_type, self.loc()));
+    pub fn getIter(self: *Builder, input: anytype, result_type: ?*const mlir.Type) View {
+        if (result_type == null) return self.inferView("cute.get_iter", &.{self.asValue(input).inner}, &.{});
+        const result = self.emit(cute_ir.get_iter(self.ctx, self.asValue(input).inner, result_type.?, self.loc()));
         return .{ .inner = result.inner, .kernel = self };
     }
 
-    pub fn getShape(self: *Builder, input: anytype, result_type: *const mlir.Type) View {
-        const result = self.emit(cute_ir.get_shape(self.ctx, self.asValue(input).inner, result_type, self.loc()));
+    pub fn getShape(self: *Builder, input: anytype, result_type: ?*const mlir.Type) View {
+        if (result_type == null) return self.inferView("cute.get_shape", &.{self.asValue(input).inner}, &.{});
+        const result = self.emit(cute_ir.get_shape(self.ctx, self.asValue(input).inner, result_type.?, self.loc()));
         return .{ .inner = result.inner, .kernel = self };
     }
 
-    pub fn addOffset(self: *Builder, input: anytype, offset: anytype, result_type: *const mlir.Type) View {
+    pub fn addOffset(self: *Builder, input: anytype, offset: anytype, result_type: ?*const mlir.Type) View {
+        if (result_type == null) return self.inferView("cute.add_offset", &.{ self.asValue(input).inner, self.asValue(offset).inner }, &.{});
         const result = self.emit(cute_ir.add_offset(
             self.ctx,
             self.asValue(input).inner,
             self.asValue(offset).inner,
-            result_type,
+            result_type.?,
             self.loc(),
         ));
         return .{ .inner = result.inner, .kernel = self };
@@ -1895,36 +2174,39 @@ pub const Builder = struct {
         return .{ .inner = result.inner, .kernel = self };
     }
 
-    pub fn tiledCopyRetile(self: *Builder, tiled: Atom, input: anytype, result_type: *const mlir.Type) View {
+    pub fn tiledCopyRetile(self: *Builder, tiled: Atom, input: anytype, result_type: ?*const mlir.Type) View {
+        if (result_type == null) return self.inferView("cute.tiled.copy.retile", &.{ tiled.inner, self.asValue(input).inner }, &.{});
         const result = self.emit(cute_ir.tiled_copy_retile(
             self.ctx,
             tiled.inner,
             self.asValue(input).inner,
-            result_type,
+            result_type.?,
             self.loc(),
         ));
         return .{ .inner = result.inner, .kernel = self };
     }
 
-    pub fn tiledMmaPartition(self: *Builder, tiled: Atom, input: anytype, coord: anytype, operand_id: u2, result_type: *const mlir.Type) View {
+    pub fn tiledMmaPartition(self: *Builder, tiled: Atom, input: anytype, coord: anytype, operand_id: u2, result_type: ?*const mlir.Type) View {
+        if (result_type == null) return self.inferView("cute.tiled.mma.partition", &.{ tiled.inner, self.asValue(input).inner, self.makeCoord(coord) }, &.{.named(self.ctx, "operand_id", .int(self.ctx, .i32, operand_id))});
         const result = self.emit(cute_ir.tiled_mma_partition(
             self.ctx,
             tiled.inner,
             self.asValue(input).inner,
             self.makeCoord(coord),
-            result_type,
+            result_type.?,
             .int(self.ctx, .i32, operand_id),
             self.loc(),
         ));
         return .{ .inner = result.inner, .kernel = self };
     }
 
-    pub fn mmaMakeFragment(self: *Builder, tiled: Atom, input: anytype, operand_id: u2, result_type: *const mlir.Type) View {
+    pub fn mmaMakeFragment(self: *Builder, tiled: Atom, input: anytype, operand_id: u2, result_type: ?*const mlir.Type) View {
+        if (result_type == null) return self.inferView("cute.mma.make_fragment", &.{ tiled.inner, self.asValue(input).inner }, &.{.named(self.ctx, "operand_id", .int(self.ctx, .i32, operand_id))});
         const result = self.emit(cute_ir.mma_make_fragment(
             self.ctx,
             tiled.inner,
             self.asValue(input).inner,
-            result_type,
+            result_type.?,
             .int(self.ctx, .i32, operand_id),
             self.loc(),
         ));
@@ -2287,7 +2569,7 @@ pub const Builder = struct {
     pub fn tcgen05Commit(self: *Builder, mbar: Value, opts: Tcgen05CommitOptions) void {
         self.emitVoid(nvvm.tcgen05_commit(
             self.ctx,
-            self.sharedBarrierPtr(mbar).inner,
+            self.sharedPtr(mbar).inner,
             opts.cta_group.toNvvm(),
             if (opts.multicast_mask) |mask| mask.to(.i16).inner else null,
             self.loc(),
@@ -2583,8 +2865,6 @@ pub const Builder = struct {
         return self.emit(nvvm.elect_sync(self.ctx, self.loc()));
     }
 
-    /// `cute.arch.shuffle_sync_bfly`: exchange a scalar with the lane at
-    /// `lane_id ^ offset` in the current warp.
     /// Warp-wide maximum of a non-negative float, as one `redux.sync` instead
     /// of a shuffle reduction: IEEE bit patterns of non-negative floats order
     /// like unsigned integers.
@@ -2602,34 +2882,53 @@ pub const Builder = struct {
         return if (dtype == .i32) reduced else reduced.bitCast(dtype);
     }
 
-    pub fn shuffleXor(self: *Builder, value: Value, offset: i32) Value {
-        const dtype = value.dtype();
-        if (dtypeBitwidth(dtype) != 32) @panic("shuffleXor currently requires a 32-bit scalar");
-        const bits = if (dtype == .i32) value else value.bitCast(.i32);
-        const shuffled = self.emit(llvm.inline_asm(
-            self.ctx,
-            "shfl.sync.bfly.b32 $0, $1, $2, 31, 0xffffffff;",
-            &.{ bits.inner, self.constant(.i32, offset).inner },
-            .{ .constraints = "=r,r,r", .result_type = .int(self.ctx, .i32) },
-            self.loc(),
-        ));
-        return if (dtype == .i32) shuffled else shuffled.bitCast(dtype);
+    /// `cute.arch.shuffle_sync_bfly`: the `value` of lane `lane_id ^ offset`.
+    pub fn shuffleXor(self: *Builder, value: Value, offset: anytype) Value {
+        return self.shuffleSync(.bfly, value, offset);
     }
 
-    /// `cute.arch.shuffle_sync`: read a scalar from lane `lane` of the
-    /// current warp. Every lane must participate.
+    /// `cute.arch.shuffle_sync`: the `value` of lane `lane`.
     pub fn shuffleIdx(self: *Builder, value: Value, lane: anytype) Value {
+        return self.shuffleSync(.idx, value, lane);
+    }
+
+    /// `cute.arch.shuffle_sync_up`: the `value` of lane `lane_id - delta`;
+    /// the first `delta` lanes keep their own.
+    pub fn shuffleUp(self: *Builder, value: Value, delta: anytype) Value {
+        return self.shuffleSync(.up, value, delta);
+    }
+
+    /// `cute.arch.shuffle_sync_down`: the `value` of lane `lane_id + delta`;
+    /// the last `delta` lanes keep their own.
+    pub fn shuffleDown(self: *Builder, value: Value, delta: anytype) Value {
+        return self.shuffleSync(.down, value, delta);
+    }
+
+    /// `cute.arch.shuffle_sync_op` of a 32-bit scalar across the whole warp,
+    /// in which every lane must take part.
+    fn shuffleSync(self: *Builder, kind: nvvm.ops.ShflKind, value: Value, offset: anytype) Value {
         const dtype = value.dtype();
-        if (dtypeBitwidth(dtype) != 32) @panic("shuffleIdx currently requires a 32-bit scalar");
-        const bits = if (dtype == .i32) value else value.bitCast(.i32);
-        const shuffled = self.emit(llvm.inline_asm(
+        if (dtypeBitwidth(dtype) != 32) @panic("warp shuffles take a 32-bit scalar");
+        const bits = if (dtype == .i32 or dtype == .f32) value else value.bitCast(.i32);
+        // One 32-lane segment, clamped at lane 0 going up and lane 31 otherwise.
+        const clamp: i32 = if (kind == .up) 0 else 31;
+        const shuffled = self.emit(nvvm.ops.shfl_sync(
             self.ctx,
-            "shfl.sync.idx.b32 $0, $1, $2, 31, 0xffffffff;",
-            &.{ bits.inner, self.constant(.i32, lane).inner },
-            .{ .constraints = "=r,r,r", .result_type = .int(self.ctx, .i32) },
+            self.constant(.i32, -1).inner,
+            bits.inner,
+            self.lift(offset).to(.i32).inner,
+            self.constant(.i32, clamp).inner,
+            bits.type_(),
+            (nvvm.ops.ShflKindAttr.get(self.ctx, .{ .value = kind }) catch @panic("invalid shuffle kind")).attribute(),
+            .{},
             self.loc(),
         ));
-        return if (dtype == .i32) shuffled else shuffled.bitCast(dtype);
+        return if (bits.dtype() == dtype) shuffled else shuffled.bitCast(dtype);
+    }
+
+    /// `cute.arch.popc`: the number of set bits of an integer.
+    pub fn popc(self: *Builder, value: Value) Value {
+        return self.emit(math.ctpop(self.ctx, value.inner, self.loc()));
     }
 
     /// Four FP32 values rounded to FP8 E4M3 (saturating) and packed into one
@@ -2717,22 +3016,22 @@ pub const Builder = struct {
 
     // mbarriers, async-proxy fences and bulk-copy groups.
 
-    /// mbarrier operands are `!llvm.ptr<3>` for NVVM. A barrier is either a CuTe
-    /// shared-memory pointer or a raw `i32` shared-memory address.
-    fn sharedBarrierPtr(self: *Builder, mbar: Value) Value {
-        if (mbar.isInt()) return self.addressPtr(mbar, .shared);
-        return self.emit(mlir.unrealized_conversion_cast(self.ctx, &.{mbar.inner}, &.{llvm.pointerType(self.ctx, NVPTXAddressSpace.shared)}, self.loc()));
+    /// A CuTe shared-memory pointer or a raw `i32` shared-memory address (an
+    /// mbarrier, a copy destination) as the `!llvm.ptr<3>` NVVM takes.
+    fn sharedPtr(self: *Builder, address: Value) Value {
+        if (address.isInt()) return self.addressPtr(address, .shared);
+        return self.emit(mlir.unrealized_conversion_cast(self.ctx, &.{address.inner}, &.{llvm.pointerType(self.ctx, NVPTXAddressSpace.shared)}, self.loc()));
     }
 
     /// Initialize a shared-memory mbarrier expecting `arrivals` per phase.
     pub fn mbarrierInit(self: *Builder, mbar: Value, arrivals: u32) void {
-        self.emitVoid(nvvm.mbarrier_init(self.ctx, self.sharedBarrierPtr(mbar).inner, self.constant(.i32, arrivals).inner, self.loc()));
+        self.emitVoid(nvvm.mbarrier_init(self.ctx, self.sharedPtr(mbar).inner, self.constant(.i32, arrivals).inner, self.loc()));
     }
 
     /// Arrive and expect `bytes` of asynchronous transactions (SM90+), as a
     /// TMA producer does before issuing its copies.
-    pub fn mbarrierArriveExpectTx(self: *Builder, mbar: Value, bytes: u32) void {
-        self.emitVoid(nvvm.mbarrier_arrive_expect_tx(self.ctx, self.sharedBarrierPtr(mbar).inner, self.constant(.i32, bytes).inner, .cta, self.loc()));
+    pub fn mbarrierArriveExpectTx(self: *Builder, mbar: Value, bytes: anytype) void {
+        self.emitVoid(nvvm.mbarrier_arrive_expect_tx(self.ctx, self.sharedPtr(mbar).inner, self.lift(bytes).to(.i32).inner, .cta, self.loc()));
     }
 
     pub const MBarrierArriveOptions = struct {
@@ -2745,7 +3044,7 @@ pub const Builder = struct {
     /// Arrive locally or at the same offset in a peer CTA. Local arrivals
     /// return the opaque state token; remote arrivals have no state result.
     pub fn mbarrierArrive(self: *Builder, mbar: Value, opts: MBarrierArriveOptions) ?Value {
-        var ptr = self.sharedBarrierPtr(mbar);
+        var ptr = self.sharedPtr(mbar);
         if (opts.peer_cta_rank_in_cluster) |rank| {
             ptr = self.emit(nvvm.mapa(self.ctx, ptr.inner, rank.inner, llvm.pointerType(self.ctx, NVPTXAddressSpace.shared_cluster), self.loc()));
         }
@@ -2772,7 +3071,7 @@ pub const Builder = struct {
     /// briefly and return false before completion. `scope` selects which
     /// threads this wait can synchronize with; the barrier remains local.
     pub fn mbarrierTryWait(self: *Builder, mbar: Value, phase: Value, opts: MBarrierTryWaitOptions) Value {
-        const ptr = self.sharedBarrierPtr(mbar);
+        const ptr = self.sharedPtr(mbar);
         if (opts.time_limit) |ticks| {
             return self.emit(nvvm.mbarrier_try_wait_parity_timelimit(self.ctx, ptr.inner, phase.inner, ticks.to(.i32).inner, opts.scope, self.loc()));
         }
@@ -2783,12 +3082,14 @@ pub const Builder = struct {
         scope: MBarrierScope = .cta,
         /// Hardware suspend hint in nanoseconds per attempt, not a total timeout.
         time_limit: u32 = 10_000_000,
-        /// Probe before suspending, as in CuTe's pipeline consumer wait.
-        test_first: bool = true,
     };
 
-    fn mbarrierWaitLoop(self: *Builder, mbar: Value, phase: Value, opts: MBarrierWaitOptions) void {
-        const ptr = self.sharedBarrierPtr(mbar);
+    /// Acquire phase `phase` of `mbar` at `scope`, suspending until it
+    /// completes, as `cute.arch.mbarrier_wait`. CuTe pipelines'
+    /// `consumer_wait(state, try_wait_token)` is this wait inside
+    /// `openIf(token.eq(false))`, the token from an earlier `mbarrierTryWait`.
+    pub fn mbarrierWait(self: *Builder, mbar: Value, phase: Value, opts: MBarrierWaitOptions) void {
+        const ptr = self.sharedPtr(mbar);
         const ticks = self.constant(.i32, opts.time_limit);
         switch (opts.scope) {
             // Preserve the operation recognized by CuTe's pipeline compiler.
@@ -2799,21 +3100,6 @@ pub const Builder = struct {
                 pending.yieldBefore(ready.eq(false), .{});
                 pending.yieldAfter(.{});
             },
-        }
-    }
-
-    /// Acquire a pipeline phase at `scope`: test without suspending, then
-    /// block only when the phase is still outstanding. The initial test matters when
-    /// a producer reaches a full ring and must yield to the consumer that
-    /// recycles its next stage.
-    pub fn mbarrierWait(self: *Builder, mbar: Value, phase: Value, opts: MBarrierWaitOptions) void {
-        if (opts.test_first) {
-            const ready = self.mbarrierTestWait(mbar, phase, .{ .scope = opts.scope });
-            var pending = self.openIf(ready.eq(false));
-            self.mbarrierWaitLoop(mbar, phase, opts);
-            pending.close();
-        } else {
-            self.mbarrierWaitLoop(mbar, phase, opts);
         }
     }
 
@@ -2904,6 +3190,49 @@ pub const Builder = struct {
         self.emitVoid(llvm.store(self.ctx, word.to(.i16).inner, self.addressPtr(address, space).inner, .{ .alignment = 2 }, self.loc()));
     }
 
+    pub const RedOptions = struct {
+        op: nvvm.ops.ReductionOp,
+        /// The PTX type, which also sets the signedness of `min` and `max`.
+        type: nvvm.ops.ReductionType,
+        /// PTX defaults to `relaxed`, and libNVVM requires an explicit ordering.
+        sem: enum { relaxed, release } = .relaxed,
+        /// PTX defaults to `gpu`.
+        scope: ?nvvm.ops.MemScopeKind = null,
+    };
+
+    /// `cute.arch.red`: atomically combine `value` into the scalar at
+    /// `address` (an integer address or a pointer in `space`), without
+    /// returning the old value.
+    pub fn red(self: *Builder, address: Value, comptime space: NVPTXAddressSpace, value: anytype, comptime opts: RedOptions) void {
+        const dtype: DType = switch (opts.type) {
+            .b32, .u32, .s32 => .i32,
+            .b64, .u64, .s64 => .i64,
+            .f16 => .f16,
+            .bf16 => .bf16,
+            .f32 => .f32,
+            .f64 => .f64,
+            .f16x2, .bf16x2 => @compileError("red: packed reductions are not supported"),
+        };
+        const operand = self.constant(dtype, value);
+        if (operand.dtype() != dtype) std.debug.panic("red: a {s} value for a .{s} reduction", .{ @tagName(operand.dtype()), @tagName(opts.type) });
+        const ptr = if (address.isInt()) self.addressPtr(address, space) else self.llvmPointer(address, space);
+        self.emitVoid(nvvm.ops.red(
+            self.ctx,
+            ptr.inner,
+            operand.inner,
+            (nvvm.ops.ReductionOpAttr.get(self.ctx, .{ .value = opts.op }) catch @panic("invalid reduction op")).attribute(),
+            (nvvm.ops.ReductionTypeAttr.get(self.ctx, .{ .value = opts.type }) catch @panic("invalid reduction type")).attribute(),
+            .{
+                .memOrder = (nvvm.ops.MemOrderKindAttr.get(self.ctx, .{ .value = switch (opts.sem) {
+                    .relaxed => .relaxed,
+                    .release => .release,
+                } }) catch @panic("invalid memory order")).attribute(),
+                .memScope = if (opts.scope) |scope| (nvvm.ops.MemScopeKindAttr.get(self.ctx, .{ .value = scope }) catch @panic("invalid memory scope")).attribute() else null,
+            },
+            self.loc(),
+        ));
+    }
+
     /// `bar.red.or.pred`: named barrier over `threads` threads that also returns whether
     /// `predicate` (i1) is true in any of them.
     pub fn barrierReduceOr(self: *Builder, id: i32, threads: i32, predicate: Value) Value {
@@ -2918,7 +3247,7 @@ pub const Builder = struct {
     /// Non-blocking acquire test of mbarrier phase `parity` (i32, 0 or 1).
     pub fn mbarrierTestWait(self: *Builder, mbar: Value, parity: Value, opts: MBarrierTryWaitOptions) Value {
         std.debug.assert(opts.time_limit == null);
-        return self.emit(nvvm.mbarrier_wait_parity(self.ctx, self.sharedBarrierPtr(mbar).inner, parity.inner, .@"test", opts.scope, self.loc()));
+        return self.emit(nvvm.mbarrier_wait_parity(self.ctx, self.sharedPtr(mbar).inner, parity.inner, .@"test", opts.scope, self.loc()));
     }
 
     /// Call an LLVM intrinsic by name (e.g. an `llvm.nvvm.*` intrinsic the NVVM dialect of
@@ -2933,6 +3262,63 @@ pub const Builder = struct {
             return null;
         }
         return self.emit(op);
+    }
+
+    pub const InlinePtxOptions = struct {
+        /// The code does more than compute its outputs from its inputs (it
+        /// accesses memory or synchronizes), so it is never removed, merged
+        /// or moved across other side effects.
+        side_effects: bool,
+    };
+
+    /// `cute.arch.inline_ptx`, with LLVM's operand numbering: `$0 ..` name the
+    /// `outputs`, then the `inputs`, and their register constraints follow
+    /// their types (`b` i1, `h` 16-bit, `r` i32, `l` i64, `f` f32, `d` f64).
+    /// Without outputs, it returns nothing. Clobbers and tied operands need
+    /// `llvm.inline_asm`.
+    pub fn inlinePtx(
+        self: *Builder,
+        ptx: []const u8,
+        comptime outputs: []const DType,
+        inputs: []const Value,
+        comptime opts: InlinePtxOptions,
+    ) if (outputs.len == 0) void else [outputs.len]Value {
+        if (outputs.len == 0 and !opts.side_effects) @compileError("inline PTX without outputs or side effects does nothing");
+        const alloc = self.arena.allocator();
+        var constraints: std.ArrayList(u8) = .empty;
+        for (outputs) |dt| constraints.print(alloc, "={c},", .{ptxConstraint(dt)}) catch @panic("OOM");
+        for (inputs) |v| constraints.print(alloc, "{c},", .{ptxConstraint(v.dtype())}) catch @panic("OOM");
+        const operands = alloc.alloc(*const mlir.Value, inputs.len) catch @panic("OOM");
+        for (inputs, operands) |v, *x| x.* = v.inner;
+        var types: [outputs.len]*const mlir.Type = undefined;
+        for (&types, outputs) |*t, dt| t.* = dt.toMlir(self.ctx);
+        const op = llvm.inline_asm(self.ctx, ptx, operands, .{
+            .result_type = switch (outputs.len) {
+                0 => null,
+                1 => types[0],
+                else => llvm.structType(self.ctx, &types),
+            },
+            .constraints = constraints.items[0..constraints.items.len -| 1],
+            .has_side_effects = opts.side_effects,
+        }, self.loc());
+        if (outputs.len == 0) return self.emitVoid(op);
+        if (outputs.len == 1) return .{self.emit(op)};
+        const results = self.emit(op);
+        var out: [outputs.len]Value = undefined;
+        for (&out, types, 0..) |*o, t, i| o.* = self.emit(llvm.extractvalue(self.ctx, results.inner, t, &.{@intCast(i)}, self.loc()));
+        return out;
+    }
+
+    fn ptxConstraint(dt: DType) u8 {
+        return switch (dt) {
+            .i1 => 'b',
+            .i16, .f16, .bf16 => 'h',
+            .i32 => 'r',
+            .i64 => 'l',
+            .f32 => 'f',
+            .f64 => 'd',
+            else => std.debug.panic("inline PTX has no register class for {s}", .{@tagName(dt)}),
+        };
     }
 
     /// 16-byte `cp.async.cg` global -> shared. With `valid` (i1) false, the destination is
@@ -2950,7 +3336,7 @@ pub const Builder = struct {
     /// Arrive on `barrier` once this thread's prior cp.async copies have landed; with
     /// `noinc`, the arrival is counted in the barrier's expected count.
     pub fn cpAsyncMbarrierArrive(self: *Builder, mbar: Value, comptime noinc: bool) void {
-        _ = self.callIntrinsic(if (noinc) "llvm.nvvm.cp.async.mbarrier.arrive.noinc.shared" else "llvm.nvvm.cp.async.mbarrier.arrive.shared", &.{self.sharedBarrierPtr(mbar)}, null);
+        _ = self.callIntrinsic(if (noinc) "llvm.nvvm.cp.async.mbarrier.arrive.noinc.shared" else "llvm.nvvm.cp.async.mbarrier.arrive.shared", &.{self.sharedPtr(mbar)}, null);
     }
 
     /// Wait until all of this thread's cp.async copies have landed.
@@ -2990,6 +3376,86 @@ pub const Builder = struct {
     /// instruction descriptor `idesc` (i32).
     pub fn tcgen05MmaF16(self: *Builder, d: Value, adesc: Value, bdesc: Value, idesc: Value, accumulate: Value) void {
         self.emitVoid(nvvm.tcgen05_mma(self.ctx, self.addressPtr(d, .tensor).inner, adesc.inner, bdesc.inner, idesc.inner, accumulate.inner, .f16, .cta_1, self.loc()));
+    }
+
+    pub const Tcgen05MmaBlockScaledArgs = struct {
+        kind: Tcgen05BlockScaledKind,
+        /// Must match the group of every other tcgen05 operation of the kernel.
+        cta_group: CtaGroup,
+        /// TMEM accumulator.
+        d: Value,
+        a: OperandSource,
+        /// Shared-memory descriptor of B.
+        b: Value,
+        /// i32 `Tcgen05MxInstrDesc.build(...)` for the same `kind`.
+        idesc: Value,
+        /// i1: D += A.B when true, D = A.B otherwise.
+        accumulate: Value,
+        /// TMEM addresses of the scale factors of A and B.
+        scale_a: Value,
+        scale_b: Value,
+    };
+
+    /// Python primitives' `tcgen05_mma_block_scale`: one block-scaled MMA,
+    /// issued by a single thread (of either CTA of a pair for `.two`). The
+    /// issuer commits it before D or the scales are read or reused.
+    pub fn tcgen05MmaBlockScaled(self: *Builder, args: Tcgen05MmaBlockScaledArgs) void {
+        const a = switch (args.a) {
+            .smem => |desc| self.smemDescriptorToInt(desc),
+            .tmem => |ptr| self.tmemPtr(ptr),
+        };
+        self.emitVoid(nvvm.ops.tcgen05_mma_block_scale(
+            self.ctx,
+            self.tmemPtr(args.d).inner,
+            a.inner,
+            self.smemDescriptorToInt(args.b).inner,
+            expectDType(args.idesc, .i32, "tcgen05MmaBlockScaled: idesc").inner,
+            expectDType(args.accumulate, .i1, "tcgen05MmaBlockScaled: accumulate").inner,
+            self.tmemPtr(args.scale_a).inner,
+            self.tmemPtr(args.scale_b).inner,
+            (nvvm.ops.Tcgen05MMAKindAttr.get(self.ctx, .{ .value = args.kind.mmaKind() }) catch @panic("invalid tcgen05 MMA kind")).attribute(),
+            (nvvm.ops.CTAGroupKindAttr.get(self.ctx, .{ .value = args.cta_group.toNvvm() }) catch @panic("invalid CTA group")).attribute(),
+            .{ .blockScale = if (args.kind.blockScale()) |block| (nvvm.ops.Tcgen05MMABlockScaleAttr.get(self.ctx, .{ .value = block }) catch @panic("invalid tcgen05 block scale")).attribute() else null },
+            self.loc(),
+        ));
+    }
+
+    pub const Tcgen05CpArgs = struct {
+        op: Tcgen05CpOp,
+        /// Must match the group of every other tcgen05 operation of the kernel.
+        cta_group: CtaGroup,
+        /// TMEM destination.
+        taddr: Value,
+        /// Shared-memory descriptor of the source matrix.
+        smem_desc: Value,
+    };
+
+    /// Python primitives' `tcgen05_cp`: an asynchronous shared-memory to
+    /// TMEM copy, issued by one thread and tracked by `tcgen05Commit`.
+    pub fn tcgen05Cp(self: *Builder, args: Tcgen05CpArgs) void {
+        self.emitVoid(nvvm.ops.tcgen05_cp(
+            self.ctx,
+            self.tmemPtr(args.taddr).inner,
+            self.smemDescriptorToInt(args.smem_desc).inner,
+            (nvvm.ops.Tcgen05CpShapeAttr.get(self.ctx, .{ .value = args.op.shape() }) catch @panic("invalid tcgen05.cp shape")).attribute(),
+            .{
+                .group = (nvvm.ops.CTAGroupKindAttr.get(self.ctx, .{ .value = args.cta_group.toNvvm() }) catch @panic("invalid CTA group")).attribute(),
+                .multicast = if (args.op.multicast()) |multicast| (nvvm.ops.Tcgen05CpMulticastAttr.get(self.ctx, .{ .value = multicast }) catch @panic("invalid tcgen05.cp multicast")).attribute() else null,
+            },
+            self.loc(),
+        ));
+    }
+
+    /// A TMEM address (i32 `lane << 16 | column`) or pointer as the LLVM pointer NVVM takes.
+    fn tmemPtr(self: *Builder, taddr: Value) Value {
+        return if (taddr.isInt()) self.addressPtr(taddr, .tensor) else self.llvmPointer(taddr, .tensor);
+    }
+
+    /// `value`, which must already be a `dt`: an operand of the wrong width
+    /// fails here instead of being truncated or extended.
+    fn expectDType(value: Value, dt: DType, comptime what: []const u8) Value {
+        if (value.dtype() != dt) std.debug.panic(what ++ " must be {s}, not {s}", .{ @tagName(dt), @tagName(value.dtype()) });
+        return value;
     }
 
     /// `tcgen05.ld.32x32b.x{n}`: thread i of the warp gets TMEM lane (warp base + i),
@@ -3081,6 +3547,29 @@ pub const Builder = struct {
         return self.bitcastTo(p, mlir.Type.int(self.ctx, .i32));
     }
 
+    /// `cute.arch.add_packed_bf16x2(rnd="rn")`: `add.rn.bf16x2` of bf16 pairs
+    /// packed in i32s, never contracted into an FMA.
+    pub fn addPackedBf16x2(self: *Builder, a: Value, b: Value) Value {
+        return self.inlinePtx("add.rn.bf16x2 $0, $1, $2;", &.{.i32}, &.{ a, b }, .{ .side_effects = false })[0];
+    }
+
+    /// `cute.arch.fma_packed_bf16x2`: `fma.rn.bf16x2` (one rounding) of bf16
+    /// pairs packed in i32s.
+    pub fn fmaPackedBf16x2(self: *Builder, a: Value, b: Value, c: Value) Value {
+        const ty = self.pairType(.bf16);
+        const result = self.emit(nvvm.ops.fma(
+            self.ctx,
+            self.bitcastTo(a, ty).inner,
+            self.bitcastTo(b, ty).inner,
+            self.bitcastTo(c, ty).inner,
+            ty,
+            (nvvm.ops.FPRoundingModeAttr.get(self.ctx, .{ .value = .rn }) catch @panic("invalid rounding mode")).attribute(),
+            .{},
+            self.loc(),
+        ));
+        return self.bitcastTo(result, mlir.Type.int(self.ctx, .i32));
+    }
+
     /// Two f32 -> a packed pair of `dt` (bf16 or f16) in an i32, `lo` in the low half.
     pub fn packHalf2(self: *Builder, lo: Value, hi: Value, comptime dt: DType) Value {
         const pair = self.emit(vector.from_elements(self.ctx, &.{ lo.to(dt).inner, hi.to(dt).inner }, self.pairType(dt), self.loc()));
@@ -3126,6 +3615,76 @@ pub const Builder = struct {
         self.emitVoid(nvvm.ops.cp_async_bulk_prefetch(self.ctx, address.inner, self.lift(bytes).to(.i32).inner, .{
             .l2CacheHint = if (opts.l2_cache_hint) |hint| hint.to(.i64).inner else null,
         }, self.loc()));
+    }
+
+    pub const CpAsyncBulkSharedClusterGlobalArgs = struct {
+        /// Shared destination (i32 address or pointer), 16-byte aligned.
+        dst: Value,
+        /// Global source (i64 address or pointer), 16-byte aligned.
+        src: Value,
+        /// i32 byte count, a multiple of 16: the transaction bytes `mbar` expects.
+        bytes: Value,
+        /// Shared mbarrier whose transaction count the copy completes.
+        mbar: Value,
+        /// i16 mask of the CTAs of the cluster that receive the bytes, at the
+        /// same offsets; null for this CTA only.
+        multicast_mask: ?Value = null,
+        /// i64 L2 cache policy (e.g. `CacheHintSm100`).
+        l2_cache_hint: ?Value = null,
+    };
+
+    /// Python primitives' `cp_async_bulk_shared_cluster_global`
+    /// (`cpasync.CopyBulkG2SOp`): a byte range from global to shared memory,
+    /// without a tensor map.
+    pub fn cpAsyncBulkSharedClusterGlobal(self: *Builder, args: CpAsyncBulkSharedClusterGlobalArgs) void {
+        // NVVM accepts a shared::cta destination, but LLVM's intrinsic takes shared::cluster.
+        const dst = self.emit(llvm.addrspacecast(self.ctx, self.sharedPtr(args.dst).inner, llvm.pointerType(self.ctx, NVPTXAddressSpace.shared_cluster), self.loc()));
+        self.emitVoid(nvvm.ops.cp_async_bulk_shared_cluster_global(
+            self.ctx,
+            dst.inner,
+            (if (args.src.isInt()) self.addressPtr(args.src, .global) else self.llvmPointer(args.src, .global)).inner,
+            self.sharedPtr(args.mbar).inner,
+            expectDType(args.bytes, .i32, "cpAsyncBulkSharedClusterGlobal: bytes").inner,
+            .{
+                .multicastMask = if (args.multicast_mask) |mask| expectDType(mask, .i16, "cpAsyncBulkSharedClusterGlobal: multicast_mask").inner else null,
+                .l2CacheHint = if (args.l2_cache_hint) |hint| expectDType(hint, .i64, "cpAsyncBulkSharedClusterGlobal: l2_cache_hint").inner else null,
+            },
+            self.loc(),
+        ));
+    }
+
+    pub const CpAsyncBulkTensorSharedCtaGlobalArgs = struct {
+        /// This CTA's shared destination (i32 address or pointer), 128-byte aligned.
+        dst: Value,
+        /// The `CUtensorMap`: a generic address (i64, e.g. `tensorMapAddress`) or pointer.
+        tma_descriptor: Value,
+        /// i32 element coordinates of the box, innermost first (1 to 5).
+        coordinates: []const Value,
+        /// Shared mbarrier whose transaction count the copy completes.
+        mbar: Value,
+        /// i64 L2 cache policy (e.g. `CacheHintSm100`).
+        l2_cache_hint: ?Value = null,
+    };
+
+    /// Python primitives' `cp_async_bulk_tensor_shared_cta_global`: a TMA tile
+    /// load into this CTA's shared memory.
+    pub fn cpAsyncBulkTensorSharedCtaGlobal(self: *Builder, args: CpAsyncBulkTensorSharedCtaGlobalArgs) void {
+        if (args.coordinates.len < 1 or args.coordinates.len > 5) std.debug.panic("cpAsyncBulkTensorSharedCtaGlobal: {d} coordinates, TMA boxes have 1 to 5", .{args.coordinates.len});
+        const coordinates = self.arena.allocator().alloc(*const mlir.Value, args.coordinates.len) catch @panic("OOM");
+        for (args.coordinates, coordinates) |c, *x| x.* = expectDType(c, .i32, "cpAsyncBulkTensorSharedCtaGlobal: coordinates").inner;
+        self.emitVoid(nvvm.ops.cp_async_bulk_tensor_shared_cluster_global(
+            self.ctx,
+            self.sharedPtr(args.dst).inner,
+            (if (args.tma_descriptor.isInt()) self.addressPtr(args.tma_descriptor, .generic) else self.llvmPointer(args.tma_descriptor, .generic)).inner,
+            coordinates,
+            self.sharedPtr(args.mbar).inner,
+            &.{},
+            .{
+                .l2CacheHint = if (args.l2_cache_hint) |hint| expectDType(hint, .i64, "cpAsyncBulkTensorSharedCtaGlobal: l2_cache_hint").inner else null,
+                .isCTAOnly = .boolean(self.ctx, true),
+            },
+            self.loc(),
+        ));
     }
 
     pub fn prefetchL1(self: *Builder, addr: Value) void {
@@ -3715,7 +4274,7 @@ test "casts, select, if-else, integer widening" {
     try expectContains(kernel, "arith.trunci");
     try expectContains(kernel, "arith.extui");
     try expectContains(kernel, "arith.select");
-    try expectContains(kernel, "shfl.sync.bfly.b32");
+    try expectContains(kernel, "#nvvm<shfl_kind bfly>");
     try expectContains(kernel, "\"scf.if\"");
     try expectContains(kernel, "}, {");
     const parsed = try mlir.Module.parse(ctx, kernel);
@@ -3798,6 +4357,7 @@ test "SM100 block-scaled MMA atoms use the CuTe DSL instruction shapes" {
     _ = b.makeBlockScaledMma(.{ .m = 256, .n = 128, .cta_group = .two }, sf_ptr);
     const nvfp4_sf_ptr = b.intToPtr(0, .f8e4m3fn, .tmem, 1);
     _ = b.makeBlockScaledMma(.{ .kind = .nvfp4_nvfp4, .n = 16 }, nvfp4_sf_ptr);
+    _ = b.makeBlockScaledMma(.{ .kind = .mxfp4_mxfp4, .n = 128 }, sf_ptr);
 
     const ir = try b.finish(.{ 192, 1, 1 });
     defer std.testing.allocator.free(ir);
@@ -3808,6 +4368,7 @@ test "SM100 block-scaled MMA atoms use the CuTe DSL instruction shapes" {
     try expectContains(ir, "sm100.mma_bs<256x16x32, num_cta = 2");
     try expectContains(ir, "sm100.mma_bs<256x128x32, num_cta = 2");
     try expectContains(ir, "sm100.mma_bs<128x16x64, num_cta = 1, ab_major = (k, k), elem_type = (f4E2M1FN, f4E2M1FN, f32), sf_type = f8E4M3FN, frag_kind = ss, vec_size = 16>");
+    try expectContains(ir, "sm100.mma_bs<128x128x64, num_cta = 1, ab_major = (k, k), elem_type = (f4E2M1FN, f4E2M1FN, f32), sf_type = f8E8M0FNU, frag_kind = ss, vec_size = 32>");
     try expectContains(ir, "non_exec_tiled_tma_load<sm_90,");
     try expectContains(ir, "non_exec_tiled_tma_load<sm_100_2sm,");
     try expectContains(ir, "tma_load<f8E4M3FN, copy_bits = 16384, mode = tiled, num_cta = 1,");
@@ -3865,23 +4426,23 @@ test "mbarrier waits preserve acquire scope through polling and blocking retries
         const phase = b.constant(.i32, 0);
         _ = b.mbarrierTestWait(barrier, phase, .{ .scope = scope });
         _ = b.mbarrierTryWait(barrier, phase, .{ .scope = scope });
-        b.mbarrierWait(barrier, phase, .{ .scope = scope, .time_limit = 1234, .test_first = false });
+        b.mbarrierWait(barrier, phase, .{ .scope = scope, .time_limit = 1234 });
         b.mbarrierWait(barrier, phase, .{ .scope = scope });
 
         const ir = try b.finish(.{ 32, 1, 1 });
         defer std.testing.allocator.free(ir);
-        try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, ir, "#nvvm.mbar_wait<test>"));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, ir, "#nvvm.mbar_wait<test>"));
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, ir, "#nvvm.mbar_wait<try>"));
         try expectContains(ir, "value = 1234 : i32");
-        try expectContains(ir, "\"scf.if\"");
+        try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, ir, "\"scf.if\""));
         switch (scope) {
             .cta => {
-                try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, ir, "#nvvm.mbar_scope<cta>"));
+                try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, ir, "#nvvm.mbar_scope<cta>"));
                 try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, ir, "\"nvvm.mbarrier.try_wait.parity\""));
                 try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, ir, "\"scf.while\""));
             },
             .cluster => {
-                try std.testing.expectEqual(@as(usize, 5), std.mem.count(u8, ir, "#nvvm.mbar_scope<cluster>"));
+                try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, ir, "#nvvm.mbar_scope<cluster>"));
                 try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, ir, "#nvvm.mem_order<acquire>"));
                 try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, ir, "\"nvvm.mbarrier.try_wait.parity.timelimit\""));
                 try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, ir, "\"scf.while\""));
@@ -3894,6 +4455,185 @@ test "mbarrier waits preserve acquire scope through polling and blocking retries
         defer parsed.deinit();
         try std.testing.expect(parsed.operation().verify());
     }
+}
+
+test "warp, reduction, packed BF16 and inline PTX primitives lower like Python's cute.arch" {
+    const ctx = try testContext();
+    defer ctx.deinit();
+    var b = try Builder.open(std.testing.allocator, ctx, "cute_arch_primitives");
+    defer b.deinit();
+    const a = try b.declareArgs(.{ .gmem = .{ .ptr = DType.i32 } });
+
+    const word = b.threadIdx().x.mul(3);
+    const xor = b.shuffleXor(word, 1);
+    const idx = b.shuffleIdx(word.to(.f32), 0);
+    const up = b.shuffleUp(word, b.constant(.i32, 2));
+    const down = b.shuffleDown(word.to(.f32), 4);
+    const bits = b.popc(xor.bitOr(up));
+    const smem = b.allocSmemStorageAddress(4096, 1024);
+    const gmem = b.ptrToInt(a.gmem, .i64);
+    b.red(smem, .shared, bits, .{ .op = .add, .type = .u32 });
+    b.red(smem.add(4), .shared, xor, .{ .op = .@"or", .type = .b32 });
+    b.red(gmem, .global, 1, .{ .op = .add, .type = .s32, .sem = .release, .scope = .gpu });
+    b.red(b.mapaShared(smem, b.constant(.i32, 1)), .shared_cluster, 1, .{ .op = .max, .type = .u32, .scope = .cluster });
+    const sum = b.addPackedBf16x2(word, up);
+    const fused = b.fmaPackedBf16x2(sum, word, sum);
+    const lowest = b.inlinePtx("{ .reg .b32 t; brev.b32 t, $1; bfind.shiftamt.u32 $0, t; }", &.{.i32}, &.{fused}, .{ .side_effects = false })[0];
+    const halves = b.inlinePtx("mov.b64 {$0, $1}, $2;", &.{ .i32, .i32 }, &.{gmem}, .{ .side_effects = false });
+    b.inlinePtx("st.global.f32 [$0], $1;", &.{}, &.{ gmem, idx.add(down) }, .{ .side_effects = true });
+    b.storeWords(4, gmem, .global, .{ lowest, halves[0], halves[1], bits });
+    b.setMinBlocksPerMp(1);
+
+    const ir = try b.finish(.{ 128, 1, 1 });
+    defer std.testing.allocator.free(ir);
+    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, ir, "\"nvvm.shfl.sync\""));
+    for ([_][]const u8{
+        "#nvvm<shfl_kind bfly>",   "#nvvm<shfl_kind idx>",      "#nvvm<shfl_kind up>", "#nvvm<shfl_kind down>",
+        "\"math.ctpop\"",          "storage:4096:0",            "#nvvm.red_op<add>",   "#nvvm.red_op<or>",
+        "#nvvm.red_type<u32>",     "#nvvm.red_type<b32>",       "#nvvm.red_type<s32>", "#nvvm.mem_order<release>",
+        "#nvvm.mem_scope<gpu>",    "add.rn.bf16x2 $0, $1, $2;", "\"nvvm.fma\"",        "#nvvm.red_op<max>",
+        "bfind.shiftamt.u32",      "\"=r,r\"",                  "\"=r,=r,l\"",         "\"l,f\"",
+        "nvvm.minctasm = 1 : i32",
+    }) |op| try expectContains(ir, op);
+    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, ir, "\"nvvm.red\""));
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, ir, "#nvvm.mem_order<relaxed>"));
+    try expectContains(ir, "(!llvm.ptr<7>, i32) -> ()");
+
+    const parsed = try mlir.Module.parse(ctx, ir);
+    defer parsed.deinit();
+    try std.testing.expect(parsed.operation().verify());
+}
+
+test "SM100 block-scaled instruction descriptors encode each MMA kind's formats" {
+    // kind::mxf4: E2M1 is format 1; M = 128, N = 128, scales from byte 2.
+    try std.testing.expectEqual(
+        @as(u32, (2 << 4) | (1 << 7) | (1 << 10) | ((128 >> 3) << 17) | (1 << 23) | ((128 >> 7) << 27) | (2 << 29)),
+        Tcgen05MxInstrDesc.build(.{ .kind = .mxf4, .a_dtype = .f4e2m1fn, .b_dtype = .f4e2m1fn, .scale_dtype = .f8e8m0fnu, .m_dim = 128, .n_dim = 128, .a_sf_id = 2, .b_sf_id = 2 }),
+    );
+    // kind::mxf8f6f4: E2M1 is format 5 and E4M3 format 0; M = 256 for a CTA pair.
+    try std.testing.expectEqual(
+        @as(u32, (3 << 4) | (5 << 7) | (0 << 10) | ((256 >> 3) << 17) | (1 << 23) | ((256 >> 7) << 27)),
+        Tcgen05MxInstrDesc.build(.{ .kind = .mxf8f6f4, .a_dtype = .f4e2m1fn, .b_dtype = .f8e4m3fn, .scale_dtype = .f8e8m0fnu, .m_dim = 256, .n_dim = 256, .a_sf_id = 0, .b_sf_id = 3 }),
+    );
+    // kind::mxf4nvf4 with UE4M3 scales (scale format 0), MN-major B.
+    try std.testing.expectEqual(
+        @as(u32, (1 << 7) | (1 << 10) | (1 << 16) | ((64 >> 3) << 17) | ((128 >> 7) << 27)),
+        Tcgen05MxInstrDesc.build(.{ .kind = .mxf4nvf4_block16, .a_dtype = .f4e2m1fn, .b_dtype = .f4e2m1fn, .scale_dtype = .f8e4m3fn, .m_dim = 128, .n_dim = 64, .a_sf_id = 0, .b_sf_id = 0, .b_major = .mn }),
+    );
+}
+
+test "SM100 block-scaled MMA, tcgen05.cp and bulk copies lower like Python's primitives" {
+    const ctx = try testContext();
+    defer ctx.deinit();
+    var b = try Builder.open(std.testing.allocator, ctx, "sm100_block_scaled_primitives");
+    defer b.deinit();
+    const a = try b.declareArgs(.{ .gmem = .{ .ptr = DType.i8 } });
+
+    const smem = b.allocSmemStorageAddress(65536, 1024);
+    const bar = smem.add(65528);
+    const gmem = b.ptrToInt(a.gmem, .i64);
+    const tmem = b.constant(.i32, 0);
+    const operand = Tcgen05SmemDesc.build(&b, smem, .{ .leading_byte_offset = 16, .stride_byte_offset = 512, .layout = .swizzle_64b });
+    const scales = Tcgen05SmemDesc.build(&b, smem.add(32768), .{ .stride_byte_offset = 128 });
+    b.tcgen05Cp(.{ .op = .@"4x32x128b", .cta_group = .one, .taddr = tmem.add(256), .smem_desc = scales });
+    b.tcgen05Cp(.{ .op = .@"2x64x128b_0123", .cta_group = .two, .taddr = tmem.add(260), .smem_desc = scales });
+    b.tcgen05MmaBlockScaled(.{
+        .kind = .mxf4,
+        .cta_group = .one,
+        .d = tmem,
+        .a = .{ .smem = operand },
+        .b = operand,
+        .idesc = b.constant(.i32, Tcgen05MxInstrDesc.build(.{ .kind = .mxf4, .a_dtype = .f4e2m1fn, .b_dtype = .f4e2m1fn, .scale_dtype = .f8e8m0fnu, .m_dim = 128, .n_dim = 128, .a_sf_id = 2, .b_sf_id = 2 })),
+        .accumulate = b.constant(.i1, true),
+        .scale_a = tmem.add(256),
+        .scale_b = tmem.add(260),
+    });
+    b.tcgen05MmaBlockScaled(.{
+        .kind = .mxf4nvf4_block16,
+        .cta_group = .two,
+        .d = tmem,
+        .a = .{ .tmem = tmem.add(128) },
+        .b = operand,
+        .idesc = b.constant(.i32, Tcgen05MxInstrDesc.build(.{ .kind = .mxf4nvf4_block16, .a_dtype = .f4e2m1fn, .b_dtype = .f4e2m1fn, .scale_dtype = .f8e4m3fn, .m_dim = 256, .n_dim = 128, .a_sf_id = 0, .b_sf_id = 0 })),
+        .accumulate = b.constant(.i1, false),
+        .scale_a = tmem.add(256),
+        .scale_b = tmem.add(260),
+    });
+    b.cpAsyncBulkSharedClusterGlobal(.{ .dst = smem.add(1024), .src = gmem, .bytes = b.constant(.i32, 512), .mbar = bar });
+    b.cpAsyncBulkSharedClusterGlobal(.{
+        .dst = smem.add(2048),
+        .src = gmem,
+        .bytes = b.constant(.i32, 512),
+        .mbar = bar,
+        .multicast_mask = b.constant(.i16, 3),
+        .l2_cache_hint = b.constant(.i64, CacheHintSm100.evict_last),
+    });
+    b.cpAsyncBulkTensorSharedCtaGlobal(.{ .dst = smem.add(4096), .tma_descriptor = gmem, .coordinates = &.{ tmem, tmem.add(128) }, .mbar = bar });
+
+    const ir = try b.finish(.{ 128, 1, 1 });
+    defer std.testing.allocator.free(ir);
+    for ([_][]const u8{
+        "#nvvm.tcgen05_cp_shape<shape_32x128b>",    "#nvvm.tcgen05_cp_multicast<warpx4>",                  "#nvvm.tcgen05_cp_shape<shape_64x128b>",
+        "#nvvm.tcgen05_cp_multicast<warpx2_01_23>", "\"nvvm.tcgen05.mma.block_scale\"",                    "#nvvm.tcgen05_mma_kind<mxf4>",
+        "#nvvm.tcgen05_mma_kind<mxf4nvf4>",         "#nvvm.tcgen05_mma_block_scale<block32>",              "#nvvm.tcgen05_mma_block_scale<block16>",
+        "#nvvm.cta_group<cta_2>",                   "#nvvm.cta_group<cta_1>",                              "\"llvm.addrspacecast\"",
+        "!llvm.ptr<7>",                             "\"nvvm.cp.async.bulk.tensor.shared.cluster.global\"", "isCTAOnly = true",
+        "!llvm.ptr<6>",
+    }) |op| try expectContains(ir, op);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, ir, "\"nvvm.tcgen05.cp\""));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, ir, "\"nvvm.cp.async.bulk.shared.cluster.global\""));
+
+    const parsed = try mlir.Module.parse(ctx, ir);
+    defer parsed.deinit();
+    try std.testing.expect(parsed.operation().verify());
+}
+
+test "shuffles clamp at lane 0 going up and at lane 31 otherwise, as Python's shuffle_sync_op" {
+    const ctx = try testContext();
+    defer ctx.deinit();
+    for ([_]nvvm.ops.ShflKind{ .up, .down }) |kind| {
+        var b = try Builder.open(std.testing.allocator, ctx, "shuffle_clamp");
+        defer b.deinit();
+        _ = try b.declareArgs(.{});
+        const lane = b.threadIdx().x;
+        _ = if (kind == .up) b.shuffleUp(lane, 2) else b.shuffleDown(lane, 2);
+        const ir = try b.finish(.{ 32, 1, 1 });
+        defer std.testing.allocator.free(ir);
+        try std.testing.expectEqual(@as(usize, @intFromBool(kind == .up)), std.mem.count(u8, ir, "value = 0 : i32"));
+        try std.testing.expectEqual(@as(usize, @intFromBool(kind == .down)), std.mem.count(u8, ir, "value = 31 : i32"));
+    }
+}
+
+test "free primitives forward to the Builder's" {
+    const ctx = try testContext();
+    defer ctx.deinit();
+    var b = try Builder.open(std.testing.allocator, ctx, "free_primitives");
+    defer b.deinit();
+    const a = try b.declareArgs(.{ .gmem = .{ .ptr = DType.i32 } });
+
+    const smem = b.allocSmemStorageAddress(4096, 1024);
+    const gmem = b.ptrToInt(a.gmem, .i64);
+    const tmem = b.constant(.i32, 0);
+    const desc = Tcgen05SmemDesc.build(&b, smem, .{ .stride_byte_offset = 128 });
+    const lane = b.threadIdx().x;
+    redAddU32(&b, gmem, popc(&b, shflUpSync(&b, lane, 1)));
+    redXorRel(&b, gmem, b.constant(.i64, 1));
+    tmaLoad1d(&b, smem.add(1024), gmem, smem, 512, @backingInt(CacheHintSm100.evict_first));
+    utccp4x32dp128bit2cta(&b, desc, tmem.add(256));
+    mmaMxf8f6f42x1SmSs(&b, desc, desc, tmem, lane, b.constant(.i64, @as(i64, Tcgen05MxInstrDesc.build(.{ .kind = .mxf8f6f4, .a_dtype = .f8e4m3fn, .b_dtype = .f8e4m3fn, .scale_dtype = .f8e8m0fnu, .m_dim = 256, .n_dim = 128, .a_sf_id = 0, .b_sf_id = 0 })) << 32), tmem.add(256), tmem.add(260));
+
+    const ir = try b.finish(.{ 128, 1, 1 });
+    defer std.testing.allocator.free(ir);
+    for ([_][]const u8{
+        "\"nvvm.red\"",                     "#nvvm.red_type<b64>",                          "#nvvm<shfl_kind up>",
+        "\"math.ctpop\"",                   "\"nvvm.cp.async.bulk.shared.cluster.global\"", "\"nvvm.tcgen05.cp\"",
+        "\"nvvm.tcgen05.mma.block_scale\"", "#nvvm.tcgen05_mma_kind<mxf8f6f4>",             "#nvvm.cta_group<cta_2>",
+    }) |op| try expectContains(ir, op);
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, ir, "llvm.inline_asm"));
+
+    const parsed = try mlir.Module.parse(ctx, ir);
+    defer parsed.deinit();
+    try std.testing.expect(parsed.operation().verify());
 }
 
 test "SM100 raw primitives preserve operand types and round-trip through MLIR" {
@@ -4199,6 +4939,619 @@ test "gather4 uses CuTe TMA atom construction, partitioning and copy options" {
     try expectContains(ir, "non_exec_2d_gather4_tma_load<sm_100_2sm");
     try expectContains(ir, "cute.copy");
     try expectContains(ir, "cache_policy");
+    const parsed = try mlir.Module.parse(ctx, ir);
+    defer parsed.deinit();
+    try std.testing.expect(parsed.operation().verify());
+}
+
+/// Low-level CUDA primitives. Prefer typed operations where they preserve the
+/// instruction semantics. Assembly fallbacks retain exact memory scopes, rounding,
+/// CTA-group/cache modifiers, and tied-register dependencies for asynchronous loads.
+const sm100_mma_peer_bit_mask: u32 = 0xFEFFFFFF;
+
+/// Side-effecting inline assembly with no result.
+pub fn asmVoid(b: *Builder, text: []const u8, args: []const Value, constraints: []const u8) void {
+    const inner = b.arena.allocator().alloc(*const mlir.Value, args.len) catch @panic("OOM");
+    for (args, inner) |a, *x| x.* = a.inner;
+    b.emitVoid(llvm.inline_asm(b.ctx, text, inner, .{ .constraints = constraints, .has_side_effects = true }, b.loc()));
+}
+
+/// Inline assembly with one result of `dtype`.
+pub fn asmValue(b: *Builder, text: []const u8, args: []const Value, dtype: DType, constraints: []const u8, side_effects: bool) Value {
+    const inner = b.arena.allocator().alloc(*const mlir.Value, args.len) catch @panic("OOM");
+    for (args, inner) |a, *x| x.* = a.inner;
+    return b.emit(llvm.inline_asm(b.ctx, text, inner, .{ .result_type = dtype.toMlir(b.ctx), .constraints = constraints, .has_side_effects = side_effects }, b.loc()));
+}
+
+/// Inline assembly with `n` results of `dtype` (an `!llvm.struct` result split with
+/// `llvm.extractvalue`, how LLVM represents multi-output asm).
+pub fn asmValues(b: *Builder, comptime n: usize, text: []const u8, args: []const Value, dtype: DType, constraints: []const u8, side_effects: bool) [n]Value {
+    return asmValuesSlice(b, n, text, args, dtype, constraints, side_effects)[0..n].*;
+}
+
+/// Inline assembly with a host-computed number of results of the same dtype.
+pub fn asmValuesSlice(b: *Builder, n: usize, text: []const u8, args: []const Value, dtype: DType, constraints: []const u8, side_effects: bool) []Value {
+    const inner = b.arena.allocator().alloc(*const mlir.Value, args.len) catch @panic("OOM");
+    for (args, inner) |a, *x| x.* = a.inner;
+    const elem = dtype.toMlir(b.ctx);
+    const struct_type = (mlir.Type.parse(b.ctx, std.fmt.allocPrint(b.arena.allocator(), "!llvm.struct<({s})>", .{structFields(b, n, elem)}) catch @panic("OOM")) catch @panic("invalid inline assembly result type"));
+    const packed_ = b.emit(llvm.inline_asm(b.ctx, text, inner, .{ .result_type = struct_type, .constraints = constraints, .has_side_effects = side_effects }, b.loc()));
+    const out = b.arena.allocator().alloc(Value, n) catch @panic("OOM");
+    for (out, 0..) |*o, i| {
+        o.* = b.emit(mlir.Operation.make(b.ctx, "llvm.extractvalue", .{
+            .operands = .{ .flat = &.{packed_.inner} },
+            .results = .{ .flat = &.{elem} },
+            .attributes = &.{.named(b.ctx, "position", .denseArray(b.ctx, .i64, &[_]i64{@intCast(i)}))},
+            .location = b.loc(),
+        }));
+    }
+    return out;
+}
+
+pub fn structFields(b: *Builder, n: usize, elem: *const mlir.Type) []const u8 {
+    var w: std.Io.Writer.Allocating = .init(b.arena.allocator());
+    for (0..n) |i| w.writer.print("{s}{f}", .{ if (i == 0) "" else ", ", elem }) catch @panic("OOM");
+    return w.written();
+}
+
+pub fn ldAcq(b: *Builder, ptr: Value) Value {
+    return asmValue(b, "ld.acquire.gpu.global.b32 $0, [$1];", &.{ptr}, .i32, "=r,l,~{memory}", true);
+}
+
+pub fn ldAcqSysU64(b: *Builder, ptr: Value) Value {
+    return asmValue(b, "ld.acquire.sys.global.b64 $0, [$1];", &.{ptr}, .i64, "=l,l,~{memory}", true);
+}
+
+pub fn ldAcqSysS32(b: *Builder, ptr: Value) Value {
+    return asmValue(b, "ld.acquire.sys.global.s32 $0, [$1];", &.{ptr}, .i32, "=r,l,~{memory}", true);
+}
+
+pub fn ldAcqSysU32(b: *Builder, ptr: Value) Value {
+    return asmValue(b, "ld.acquire.sys.global.u32 $0, [$1];", &.{ptr}, .i32, "=r,l,~{memory}", true);
+}
+
+pub fn ldAcqGpuU64(b: *Builder, ptr: Value) Value {
+    return asmValue(b, "ld.acquire.gpu.global.u64 $0, [$1];", &.{ptr}, .i64, "=l,l,~{memory}", true);
+}
+
+pub fn atomicAddU32(b: *Builder, ptr: Value, value: anytype) Value {
+    return asmValue(b, "atom.global.add.u32 $0, [$1], $2;", &.{ ptr, liftAs(b, value, .i32) }, .i32, "=r,l,r", true);
+}
+
+pub fn atomicAddU64(b: *Builder, ptr: Value, value: Value) Value {
+    return asmValue(b, "atom.global.add.u64 $0, [$1], $2;", &.{ ptr, value }, .i64, "=l,l,l", true);
+}
+
+pub fn atomicAddSys(b: *Builder, ptr: Value, value: Value) Value {
+    return asmValue(b, "atom.sys.global.add.u64 $0, [$1], $2;", &.{ ptr, value }, .i64, "=l,l,l", true);
+}
+
+pub fn atomicAddRel(b: *Builder, ptr: Value, value: anytype) Value {
+    return asmValue(b, "atom.release.gpu.global.add.u32 $0, [$1], $2;", &.{ ptr, liftAs(b, value, .i32) }, .i32, "=r,l,r,~{memory}", true);
+}
+
+pub fn stRelSys(b: *Builder, ptr: Value, value: Value) void {
+    asmVoid(b, "st.release.sys.global.u64 [$0], $1;", &.{ ptr, value }, "l,l,~{memory}");
+}
+
+/// `red.gpu.global.add.s32` (`Builder.red`).
+pub fn redAddS32(b: *Builder, ptr: Value, value: anytype) void {
+    b.red(ptr, .global, value, .{ .op = .add, .type = .s32, .scope = .gpu });
+}
+
+/// `red.gpu.global.add.u32` (`Builder.red`).
+pub fn redAddU32(b: *Builder, ptr: Value, value: anytype) void {
+    b.red(ptr, .global, value, .{ .op = .add, .type = .u32, .scope = .gpu });
+}
+
+/// `red.release.gpu.global.xor.b64` (`Builder.red`).
+pub fn redXorRel(b: *Builder, ptr: Value, value: Value) void {
+    b.red(ptr, .global, value, .{ .op = .xor, .type = .b64, .sem = .release, .scope = .gpu });
+}
+
+/// `red.release.gpu.global.add.u32` (`Builder.red`).
+pub fn redAddRel(b: *Builder, ptr: Value, value: anytype) void {
+    b.red(ptr, .global, value, .{ .op = .add, .type = .u32, .sem = .release, .scope = .gpu });
+}
+
+/// `red.release.sys.global.add.s32` (`Builder.red`).
+pub fn redAddRelSys(b: *Builder, ptr: Value, value: anytype) void {
+    b.red(ptr, .global, value, .{ .op = .add, .type = .s32, .sem = .release, .scope = .sys });
+}
+
+pub fn atomicAddBlockShared(b: *Builder, smem: Value, value: anytype) Value {
+    return asmValue(b, "atom.shared.cta.add.u32 $0, [$1], $2;", &.{ smem, liftAs(b, value, .i32) }, .i32, "=r,r,r,~{memory}", true);
+}
+
+pub fn fenceAcqRelCta(b: *Builder) void {
+    asmVoid(b, "fence.acq_rel.cta;", &.{}, "~{memory}");
+}
+
+pub fn liftAs(b: *Builder, value: anytype, dt: DType) Value {
+    if (@TypeOf(value) == Value) return value;
+    return b.constant(dt, value);
+}
+
+/// `cvta`-style widening of an `i32` shared-memory address to the 64-bit operand
+/// `__cvta_generic_to_shared` gives DeepGEMM's `"l"` constraints.
+pub fn zext64(b: *Builder, v: Value) Value {
+    if (v.dtype() == .i64) return v;
+    return b.emit(arith.extui(b.ctx, v.inner, DType.i64.toMlir(b.ctx), b.loc()));
+}
+
+pub fn i16Of(b: *Builder, v: Value) Value {
+    return if (v.dtype() == .i16) v else b.emit(arith.trunci(b.ctx, v.inner, DType.i16.toMlir(b.ctx), b.loc()));
+}
+
+pub fn cst32(b: *Builder, v: anytype) Value {
+    return b.constant(.i32, @as(i32, @bitCast(@as(u32, @truncate(@as(u64, @bitCast(@as(i64, v))))))));
+}
+
+pub fn cst64(b: *Builder, v: u64) Value {
+    return b.constant(.i64, @as(i64, @bitCast(v)));
+}
+
+pub fn getSmIdx(b: *Builder) Value {
+    return asmValue(b, "mov.u32 $0, %smid;", &.{}, .i32, "=r", false);
+}
+
+pub fn getLaneIdx(b: *Builder) Value {
+    return asmValue(b, "mov.u32 $0, %laneid;", &.{}, .i32, "=r", false);
+}
+
+/// `ptx::get_grid_idx`: the 64-bit `%gridid`, unique per launch.
+pub fn getGridIdx(b: *Builder) Value {
+    return asmValue(b, "mov.u64 $0, %gridid;", &.{}, .i64, "=l", true);
+}
+
+pub fn blockRankInCluster(b: *Builder) Value {
+    return asmValue(b, "mov.u32 $0, %cluster_ctarank;\n", &.{}, .i32, "=r", true);
+}
+
+/// `clock64()` (`mov.u64 %rd, %clock64;`).
+pub fn clock64(b: *Builder) Value {
+    return asmValue(b, "mov.u64 $0, %clock64;", &.{}, .i64, "=l", true);
+}
+
+/// Keep the original election sequence until typed election matches its small-batch performance.
+pub fn electOneSync(b: *Builder) Value {
+    const pred = asmValue(b,
+        \\{
+        \\.reg .b32 %rx;
+        \\.reg .pred %px;
+        \\     mov.u32 $0, 0;
+        \\     elect.sync %rx|%px, $1;
+        \\@%px mov.s32 $0, 1;
+        \\}
+    , &.{cst32(b, 0xFFFFFFFF)}, .i32, "=r,r", true);
+    return pred.ne(0);
+}
+
+/// `asm volatile("trap;")` (`DG_TRAP_ONLY_DEVICE_ASSERT`, and this port's timeout).
+pub fn trap(b: *Builder) void {
+    asmVoid(b, "trap;", &.{}, "~{memory}");
+}
+
+/// `ptx::sync_unaligned(num_threads, barrier_idx)`: `barrier.sync id, n` (threads of a warp may
+/// reach it at different program points).
+pub fn syncUnaligned(b: *Builder, num_threads: anytype, barrier_idx: anytype) void {
+    asmVoid(b, "barrier.sync $0, $1;", &.{ liftAs(b, barrier_idx, .i32), liftAs(b, num_threads, .i32) }, "r,r,~{memory}");
+}
+
+/// `cute::cluster_arrive`.
+pub fn clusterArrive(b: *Builder) void {
+    asmVoid(b, "barrier.cluster.arrive.aligned;\n", &.{}, "~{memory}");
+}
+
+/// `cudaGridDependencySynchronize()` (`griddepcontrol.wait;`, PDL).
+pub fn gridDependencySynchronize(b: *Builder) void {
+    asmVoid(b, "griddepcontrol.wait;", &.{}, "~{memory}");
+}
+
+/// `cutlass::arch::warpgroup_reg_alloc<RegCount>`.
+pub fn warpgroupRegAlloc(b: *Builder, reg_count: u32) void {
+    asmVoid(b, std.fmt.allocPrint(b.arena.allocator(), "setmaxnreg.inc.sync.aligned.u32 {d};\n", .{reg_count}) catch @panic("OOM"), &.{}, "");
+}
+
+/// `cutlass::arch::warpgroup_reg_dealloc<RegCount>`.
+pub fn warpgroupRegDealloc(b: *Builder, reg_count: u32) void {
+    asmVoid(b, std.fmt.allocPrint(b.arena.allocator(), "setmaxnreg.dec.sync.aligned.u32 {d};\n", .{reg_count}) catch @panic("OOM"), &.{}, "");
+}
+
+/// `ptx::ld_volatile(const uint64_t*)`.
+pub fn ldVolatileU64(b: *Builder, ptr: Value) Value {
+    return asmValue(b, "ld.volatile.global.b64 $0, [$1];", &.{ptr}, .i64, "=l,l", true);
+}
+
+/// `ptx::ld_volatile(const uint32_t*)`.
+pub fn ldVolatileU32(b: *Builder, ptr: Value) Value {
+    return asmValue(b, "ld.volatile.global.b32 $0, [$1];", &.{ptr}, .i32, "=r,l", true);
+}
+
+/// `ptx::ld_shared(const uint32_t*)`.
+pub fn ldSharedU32(b: *Builder, smem: Value) Value {
+    return asmValue(b, "ld.shared.u32 $0, [$1];", &.{zext64(b, smem)}, .i32, "=r,l", true);
+}
+
+/// `ptx::ld_shared(const float2*)`.
+pub fn ldSharedF32x2(b: *Builder, smem: Value) [2]Value {
+    return asmValues(b, 2, "ld.shared.v2.f32 {$0, $1}, [$2];", &.{zext64(b, smem)}, .f32, "=f,=f,l", true);
+}
+
+/// `ptx::ld_shared(const float4*)`.
+pub fn ldSharedF32x4(b: *Builder, smem: Value) [4]Value {
+    return asmValues(b, 4, "ld.shared.v4.f32 {$0, $1, $2, $3}, [$4];", &.{zext64(b, smem)}, .f32, "=f,=f,=f,=f,l", true);
+}
+
+/// `ptx::ld_shared(const uint4*)`.
+pub fn ldSharedU32x4(b: *Builder, smem: Value) [4]Value {
+    return asmValues(b, 4, "ld.shared.v4.u32 {$0, $1, $2, $3}, [$4];", &.{zext64(b, smem)}, .i32, "=r,=r,=r,=r,l", true);
+}
+
+/// `ptx::st_shared(const void*, x, y, z, w)`.
+pub fn stSharedU32x4(b: *Builder, smem: Value, w: [4]Value) void {
+    asmVoid(b, "st.shared.v4.u32 [$0], {$1, $2, $3, $4};", &.{ zext64(b, smem), w[0], w[1], w[2], w[3] }, "l,r,r,r,r");
+}
+
+/// `ptx::st_shared(const uint32_t*, uint32_t)`.
+pub fn stSharedU32(b: *Builder, smem: Value, value: Value) void {
+    asmVoid(b, "st.shared.u32 [$0], $1;", &.{ zext64(b, smem), value }, "l,r");
+}
+
+/// `ptx::st_shared(const float2*, float2)`.
+pub fn stSharedF32x2(b: *Builder, smem: Value, v: [2]Value) void {
+    asmVoid(b, "st.shared.v2.f32 [$0], {$1, $2};", &.{ zext64(b, smem), v[0], v[1] }, "l,f,f");
+}
+
+/// `ptx::st_shared_bulk(smem, num_bytes)`: zero `num_bytes` (a multiple of 8) of shared memory.
+pub fn stSharedBulk(b: *Builder, smem: Value, num_bytes: u32) void {
+    std.debug.assert(num_bytes % 8 == 0);
+    asmVoid(b, "st.bulk.weak.shared::cta [$0], $1, 0;", &.{ zext64(b, smem), b.constant(.i64, num_bytes) }, "l,l,~{memory}");
+}
+
+/// `ptx::mapa_shared(ptr, dst_cta_idx)`: this CTA's shared address in cluster CTA `cta`.
+pub fn mapaShared(b: *Builder, smem: Value, dst_cta_idx: Value) Value {
+    return asmValue(b, "mapa.shared::cluster.u32 $0, $1, $2;", &.{ smem, dst_cta_idx }, .i32, "=r,r,r", true);
+}
+
+/// `ptx::st_async_cluster(dst, src, dst_cta_idx, barrier)` for `words.len / 4` 16-byte
+/// chunks: `st.async` into CTA `dst_cta_idx`'s shared memory, completing the bytes on its
+/// mbarrier at `barrier` (both local addresses, mapped with `mapa`).
+pub fn stAsyncCluster(b: *Builder, dst: Value, words: []const Value, dst_cta_idx: Value, barrier: Value) void {
+    std.debug.assert(words.len % 4 == 0);
+    const mapped_barrier = mapaShared(b, barrier, dst_cta_idx);
+    const mapped_dst = mapaShared(b, dst, dst_cta_idx);
+    var i: usize = 0;
+    while (i < words.len) : (i += 4) {
+        asmVoid(
+            b,
+            "st.async.shared::cluster.mbarrier::complete_tx::bytes.u32.v4 [$0], {$1, $2, $3, $4}, [$5];",
+            &.{ mapped_dst.add(@as(i32, @intCast(i * 4))), words[i], words[i + 1], words[i + 2], words[i + 3], mapped_barrier },
+            "r,r,r,r,r,r,~{memory}",
+        );
+    }
+}
+
+/// `ptx::SM100_U8x4_STSM_T<T>::copy(src, smem)`: `stmatrix.m16n8.x1.trans.b8`.
+pub fn stmatrixU8x4T(b: *Builder, src: Value, smem: Value) void {
+    asmVoid(b, "stmatrix.sync.aligned.m16n8.x1.trans.shared.b8 [$0], {$1};\n", &.{ zext64(b, smem), src }, "l,r");
+}
+
+/// `ptx::SM90_U32x4_STSM_T<T>::copy(s0, s1, s2, s3, smem)`: `stmatrix.x4.m8n8.trans.b16`.
+pub fn stmatrixU32x4T(b: *Builder, src: [4]Value, smem: Value) void {
+    asmVoid(b, "stmatrix.sync.aligned.x4.m8n8.shared.b16.trans [$0], {$1, $2, $3, $4};\n", &.{ zext64(b, smem), src[0], src[1], src[2], src[3] }, "l,r,r,r,r");
+}
+
+/// `ClusterBarrier::arrive()` on this CTA's barrier.
+pub fn mbarrierArrive(b: *Builder, bar: Value) void {
+    asmVoid(b, "{\n\tmbarrier.arrive.shared::cta.b64 _, [$0];\n\t}", &.{bar}, "r,~{memory}");
+}
+
+/// `ClusterBarrier::arrive(cta_id, pred = true)`: arrive on the barrier at the same offset of
+/// cluster CTA `cta_id`.
+pub fn mbarrierArriveCluster(b: *Builder, bar: Value, cta_id: Value) void {
+    asmVoid(
+        b,
+        "{\n\t.reg .b32 remAddr32;\n\tmapa.shared::cluster.u32  remAddr32, $0, $1;\n\tmbarrier.arrive.shared::cluster.b64  _, [remAddr32];\n\t}",
+        &.{ bar, cta_id },
+        "r,r,~{memory}",
+    );
+}
+
+/// `ClusterTransactionBarrier::arrive_and_expect_tx(bytes, cta_id, pred)`: on cluster CTA
+/// `cta_id`'s barrier, only when `pred == 1`.
+pub fn mbarrierArriveAndExpectTxCluster(b: *Builder, bar: Value, transaction_bytes: anytype, cta_id: Value, pred: Value) void {
+    asmVoid(
+        b,
+        "{\n\t.reg .pred p;\n\t.reg .b32 remAddr32;\n\tsetp.eq.u32 p, $2, 1;\n\t@p mapa.shared::cluster.u32  remAddr32, $0, $1;\n\t@p mbarrier.arrive.expect_tx.shared::cluster.b64  _, [remAddr32], $3;\n\t}",
+        &.{ bar, cta_id, pred, liftAs(b, transaction_bytes, .i32) },
+        "r,r,r,r,~{memory}",
+    );
+}
+
+/// `cute::prefetch_tma_descriptor(desc)` (generic descriptor address).
+pub fn prefetchTmaDescriptor(b: *Builder, desc: Value) void {
+    asmVoid(b, "prefetch.tensormap [$0];", &.{desc}, "l,~{memory}");
+}
+
+/// `SM100_TMA_2SM_LOAD_2D::copy(desc, mbar, cache_hint, smem, c0, c1)`: issued by both CTAs of
+/// the pair; the barrier address is masked so the bytes complete on the leader's barrier.
+pub fn tma2SmLoad2d(b: *Builder, desc: Value, mbar: Value, cache_hint: u64, smem: Value, c0: Value, c1: Value) void {
+    asmVoid(
+        b,
+        "cp.async.bulk.tensor.2d.cta_group::2.shared::cluster.global.mbarrier::complete_tx::bytes.L2::cache_hint [$0], [$1, {$3, $4}], [$2], $5;",
+        &.{ smem, desc, mbar.bitAnd(cst32(b, sm100_mma_peer_bit_mask)), c0, c1, cst64(b, cache_hint) },
+        "r,l,r,r,r,l,~{memory}",
+    );
+}
+
+/// `SM100_TMA_2SM_LOAD_4D::copy(desc, mbar, cache_hint, smem, c0, c1, c2, c3)`.
+pub fn tma2SmLoad4d(b: *Builder, desc: Value, mbar: Value, cache_hint: u64, smem: Value, c: [4]Value) void {
+    asmVoid(
+        b,
+        "cp.async.bulk.tensor.4d.cta_group::2.shared::cluster.global.mbarrier::complete_tx::bytes.L2::cache_hint [$0], [$1, {$3, $4, $5, $6}], [$2], $7;",
+        &.{ smem, desc, mbar.bitAnd(cst32(b, sm100_mma_peer_bit_mask)), c[0], c[1], c[2], c[3], cst64(b, cache_hint) },
+        "r,l,r,r,r,r,r,l,~{memory}",
+    );
+}
+
+/// `ptx::tma_load_1d(dst, src, mbar, num_bytes, hint = EVICT_FIRST)`: non-tensor bulk copy of
+/// `num_bytes` from a global (possibly peer) address into this CTA's shared memory.
+pub fn tmaLoad1d(b: *Builder, dst: Value, src: Value, mbar: Value, num_bytes: anytype, cache_hint: u64) void {
+    b.cpAsyncBulkSharedClusterGlobal(.{ .dst = dst, .src = src, .bytes = liftAs(b, num_bytes, .i32), .mbar = mbar, .l2_cache_hint = cst64(b, cache_hint) });
+}
+
+/// `ptx::tma_store_1d(dst, src, num_bytes, hint = EVICT_NORMAL)`.
+pub fn tmaStore1d(b: *Builder, dst: Value, src: Value, num_bytes: anytype, cache_hint: u64) void {
+    asmVoid(
+        b,
+        "cp.async.bulk.global.shared::cta.bulk_group.L2::cache_hint [$0], [$1], $2, $3;\n",
+        &.{ dst, src, liftAs(b, num_bytes, .i32), cst64(b, cache_hint) },
+        "l,r,r,l,~{memory}",
+    );
+}
+
+/// `cute::SM90_TMA_STORE_2D::copy(desc, smem, c0, c1)`.
+pub fn tmaStore2d(b: *Builder, desc: Value, smem: Value, c0: Value, c1: Value) void {
+    asmVoid(b, "cp.async.bulk.tensor.2d.global.shared::cta.bulk_group [$0, {$2, $3}], [$1];", &.{ desc, smem, c0, c1 }, "l,r,r,r,~{memory}");
+}
+
+/// `cute::TMEM::Allocator2Sm::allocate(num_columns, dst)`: write the base column to shared `dst`.
+pub fn tmemAllocate2Sm(b: *Builder, num_columns: u32, dst: Value) void {
+    asmVoid(b, "tcgen05.alloc.cta_group::2.sync.aligned.shared::cta.b32 [$0], $1;", &.{ dst, cst32(b, num_columns) }, "r,r,~{memory}");
+}
+
+/// `cute::TMEM::Allocator2Sm::free(tmem_ptr, num_columns)`.
+pub fn tmemFree2Sm(b: *Builder, tmem_ptr: Value, num_columns: u32) void {
+    asmVoid(b, "{\n\ttcgen05.dealloc.cta_group::2.sync.aligned.b32  $0, $1; \n\t}", &.{ tmem_ptr, cst32(b, num_columns) }, "r,r,~{memory}");
+}
+
+/// `ptx::tcgen05_before_thread_sync`.
+pub fn tcgen05BeforeThreadSync(b: *Builder) void {
+    asmVoid(b, "tcgen05.fence::before_thread_sync;", &.{}, "~{memory}");
+}
+
+/// `ptx::tcgen05_after_thread_sync`.
+pub fn tcgen05AfterThreadSync(b: *Builder) void {
+    asmVoid(b, "tcgen05.fence::after_thread_sync;", &.{}, "~{memory}");
+}
+
+/// `cutlass::arch::fence_view_async_tmem_load` (`tcgen05.wait::ld`).
+pub fn fenceViewAsyncTmemLoad(b: *Builder) void {
+    asmVoid(b, "{\n\ttcgen05.wait::ld.sync.aligned; \n}", &.{}, "~{memory}");
+}
+
+/// `fence_view_async_tmem_load` with the values of earlier TMEM loads threaded through it, so
+/// LLVM cannot move their uses above the wait (the PTX is the same single instruction).
+pub fn fenceViewAsyncTmemLoadValues(b: *Builder, comptime n: usize, values: [n]Value) [n]Value {
+    comptime var constraints: []const u8 = "";
+    inline for (0..n) |i| constraints = constraints ++ (if (i == 0) "" else ",") ++ "=r";
+    inline for (0..n) |i| constraints = constraints ++ std.fmt.comptimePrint(",{d}", .{i});
+    constraints = constraints ++ ",~{memory}";
+    return asmValues(b, n, "{\n\ttcgen05.wait::ld.sync.aligned; \n}", &values, .i32, constraints, true);
+}
+
+/// `fenceViewAsyncTmemLoadValues` for a run-time number of values (the epilogue's store blocks
+/// hold `STORE_BLOCK_M / ATOM_M * 8` words): the same single `tcgen05.wait::ld`, every value
+/// tied through it.
+pub fn fenceViewAsyncTmemLoadSlice(b: *Builder, values: []const Value) []Value {
+    const n = values.len;
+    const a = b.arena.allocator();
+    var w: std.Io.Writer.Allocating = .init(a);
+    for (0..n) |i| w.writer.print("{s}=r", .{if (i == 0) "" else ","}) catch @panic("OOM");
+    for (0..n) |i| w.writer.print(",{d}", .{i}) catch @panic("OOM");
+    w.writer.writeAll(",~{memory}") catch @panic("OOM");
+    return asmValuesSlice(b, n, "{\n\ttcgen05.wait::ld.sync.aligned; \n}", values, .i32, w.written(), true);
+}
+
+/// `cute::SM100_TMEM_LOAD_16dp256b1x::copy(src, d0, d1, d2, d3)`: lane t of the warp gets
+/// rows `base + t/4` (d0, d1) and `base + 8 + t/4` (d2, d3), columns `2(t%4)`, `2(t%4)+1`.
+pub fn tmemLoad16dp256b1x(b: *Builder, taddr: Value) [4]Value {
+    return asmValues(b, 4, "tcgen05.ld.sync.aligned.16x256b.x1.b32{$0, $1, $2, $3},[$4];\n", &.{taddr}, .i32, "=r,=r,=r,=r,r", true);
+}
+
+/// `cute::SM100_UTCCP_4x32dp128bit_2cta::copy(src_desc, dst_taddr)`.
+pub fn utccp4x32dp128bit2cta(b: *Builder, src_desc: Value, dst_taddr: Value) void {
+    b.tcgen05Cp(.{ .op = .@"4x32x128b", .cta_group = .two, .taddr = dst_taddr, .smem_desc = src_desc });
+}
+
+/// `ptx::SM100_MMA_MXF8F6F4_2x1SM_SS::fma(desc_a, desc_b, tmem_c, scale_c, desc, tmem_sfa,
+/// tmem_sfb)`: `desc` is the 64-bit runtime descriptor (`instr << 32`), `scale_c` (i32)
+/// nonzero accumulates.
+pub fn mmaMxf8f6f42x1SmSs(b: *Builder, desc_a: Value, desc_b: Value, tmem_c: Value, scale_c: Value, desc: Value, tmem_sfa: Value, tmem_sfb: Value) void {
+    b.tcgen05MmaBlockScaled(.{
+        .kind = .mxf8f6f4,
+        .cta_group = .two,
+        .d = tmem_c,
+        .a = .{ .smem = desc_a },
+        .b = desc_b,
+        .idesc = b.emit(arith.trunci(b.ctx, desc.shrLogical(32).inner, DType.i32.toMlir(b.ctx), b.loc())),
+        .accumulate = scale_c.ne(0),
+        .scale_a = tmem_sfa,
+        .scale_b = tmem_sfb,
+    });
+}
+
+/// `cutlass::arch::umma_arrive_multicast_2x1SM(barrier, cta_mask)`: inside `elect_one_sync`,
+/// `tcgen05.commit` arriving on `barrier` in every CTA of `cta_mask`.
+pub fn ummaArriveMulticast2x1Sm(b: *Builder, bar: Value, cta_mask: u16) void {
+    var elected = b.openIf(electOneSync(b));
+    {
+        asmVoid(
+            b,
+            "{\n\ttcgen05.commit.cta_group::2.mbarrier::arrive::one.shared::cluster.multicast::cluster.b64 [$0], $1; \n\t}",
+            &.{ bar, b.constant(.i16, @as(i16, @bitCast(cta_mask))) },
+            "r,h,~{memory}",
+        );
+        elected.close();
+    }
+}
+
+pub fn bits32(v: Value) Value {
+    return if (v.dtype() == .i32) v else v.bitCast(.i32);
+}
+
+pub fn fromBits32(v: Value, dt: DType) Value {
+    return if (dt == .i32) v else v.bitCast(dt);
+}
+
+/// `__shfl_sync(0xffffffff, v, src_lane)` / `ptx::exchange` (32-bit).
+pub fn shflSync(b: *Builder, v: Value, src_lane: anytype) Value {
+    return b.shuffleIdx(v, src_lane);
+}
+
+/// `__shfl_xor_sync(0xffffffff, v, lane_mask)`.
+pub fn shflXorSync(b: *Builder, v: Value, lane_mask: anytype) Value {
+    return b.shuffleXor(v, lane_mask);
+}
+
+/// `__shfl_up_sync(0xffffffff, v, delta)`.
+pub fn shflUpSync(b: *Builder, v: Value, delta: anytype) Value {
+    return b.shuffleUp(v, delta);
+}
+
+/// `__reduce_add_sync(0xffffffff, v)` (u32).
+pub fn reduceAddSync(b: *Builder, v: Value) Value {
+    return asmValue(b, "redux.sync.add.u32 $0, $1, $2;", &.{ v, cst32(b, 0xFFFFFFFF) }, .i32, "=r,r,r", true);
+}
+
+/// `__reduce_min_sync(0xffffffff, v)` (u32).
+pub fn reduceMinSync(b: *Builder, v: Value) Value {
+    return asmValue(b, "redux.sync.min.u32 $0, $1, $2;", &.{ v, cst32(b, 0xFFFFFFFF) }, .i32, "=r,r,r", true);
+}
+
+/// `__all_sync(0xffffffff, pred)` (`pred` i1; returns i1).
+pub fn allSync(b: *Builder, pred: Value) Value {
+    const r = asmValue(b, "{ .reg .pred p, q; setp.ne.u32 p, $1, 0; vote.sync.all.pred q, p, $2; selp.u32 $0, 1, 0, q; }", &.{ pred.to(.i32), cst32(b, 0xFFFFFFFF) }, .i32, "=r,r,r", true);
+    return r.ne(0);
+}
+
+pub fn popc(b: *Builder, v: Value) Value {
+    return b.popc(v);
+}
+
+/// `__ffs(v)`: 1-based index of the lowest set bit, 0 for 0 (nvcc: `brev` + `bfind.shiftamt`).
+pub fn ffs(b: *Builder, v: Value) Value {
+    return asmValue(b, "{ .reg .b32 r; brev.b32 r, $1; bfind.shiftamt.u32 $0, r; }", &.{v}, .i32, "=r,r", false).add(1);
+}
+
+/// `__fns(mask, base, offset)`: position of the `offset`-th set bit of `mask` from `base`.
+pub fn fns(b: *Builder, mask: Value, base: anytype, offset: Value) Value {
+    return asmValue(b, "fns.b32 $0, $1, $2, $3;", &.{ mask, liftAs(b, base, .i32), offset }, .i32, "=r,r,r,r", false);
+}
+
+/// `fminf(a, b)` (`min.f32`, NaN-ignoring; `kClampAfterSilu`).
+pub fn fminf(b: *Builder, x: Value, y: Value) Value {
+    return asmValue(b, "min.f32 $0, $1, $2;", &.{ x, y }, .f32, "=f,f,f", false);
+}
+
+/// `fabsf(x)` (`abs.f32`).
+pub fn fabsf(b: *Builder, x: Value) Value {
+    return asmValue(b, "abs.f32 $0, $1;", &.{x}, .f32, "=f,f", false);
+}
+
+/// `math::fast_rcp(x)`.
+pub fn fastRcp(b: *Builder, x: Value) Value {
+    return asmValue(b, "rcp.approx.ftz.f32 $0, $1;", &.{x}, .f32, "=f,f", true);
+}
+
+/// `__expf(x)` without `--use_fast_math`: `ex2.approx.f32(x * log2(e))` (non-FTZ).
+pub fn expfFast(b: *Builder, x: Value) Value {
+    return asmValue(b, "{ .reg .f32 t; mul.f32 t, $1, 0f3FB8AA3B; ex2.approx.f32 $0, t; }", &.{x}, .f32, "=f,f", false);
+}
+
+/// `__expf(-x)`: nvcc folds the negation into the constant (`mul.f32 t, x, -log2(e)`).
+pub fn expfFastNeg(b: *Builder, x: Value) Value {
+    return asmValue(b, "{ .reg .f32 t; mul.f32 t, $1, 0fBFB8AA3B; ex2.approx.f32 $0, t; }", &.{x}, .f32, "=f,f", false);
+}
+
+/// `__float22bfloat162_rn({lo, hi})`: bf16x2 word, `lo` in the low half.
+pub fn float22bfloat162Rn(b: *Builder, lo: Value, hi: Value) Value {
+    return asmValue(b, "{ cvt.rn.bf16x2.f32 $0, $2, $1;}\n", &.{ lo, hi }, .i32, "=r,f,f", false);
+}
+
+/// `__hmin2(a, b)` on bf16x2 words.
+pub fn hmin2Bf16(b: *Builder, x: Value, y: Value) Value {
+    return asmValue(b, "{ min.bf16x2 $0,$1,$2;\n}", &.{ x, y }, .i32, "=r,r,r", false);
+}
+
+/// `__hmax2(a, b)` on bf16x2 words.
+pub fn hmax2Bf16(b: *Builder, x: Value, y: Value) Value {
+    return asmValue(b, "{ max.bf16x2 $0,$1,$2;\n}", &.{ x, y }, .i32, "=r,r,r", false);
+}
+
+/// `__bfloat1622float2(word)`: `{low, high}` f32 (exact).
+pub fn bfloat1622float2(b: *Builder, word: Value) [2]Value {
+    return asmValues(b, 2, "{ .reg .b16 l, h; mov.b32 {l, h}, $2; cvt.f32.bf16 $0, l; cvt.f32.bf16 $1, h; }", &.{word}, .f32, "=f,=f,r", false);
+}
+
+/// `ptx::accumulate(float2& a, nv_bfloat162 b)`: `a.x += bf16(b.x)`, `a.y += bf16(b.y)` with
+/// `add.rn.f32.bf16` (one rounding, the bf16 widened exactly).
+pub fn accumulateBf16x2(b: *Builder, acc: [2]Value, bf16x2: Value) [2]Value {
+    const lo = i16Of(b, bf16x2);
+    const hi = i16Of(b, bf16x2.shrLogical(16));
+    return .{
+        asmValue(b, "add.rn.f32.bf16 $0, $1, $0;\n", &.{ lo, acc[0] }, .f32, "=f,h,0", false),
+        asmValue(b, "add.rn.f32.bf16 $0, $1, $0;\n", &.{ hi, acc[1] }, .f32, "=f,h,0", false),
+    };
+}
+/// IEEE operations used when staging quantized inputs; no FTZ or contraction.
+pub fn divRn(b: *Builder, x: Value, y: Value) Value {
+    return asmValue(b, "div.rn.f32 $0, $1, $2;", &.{ x, y }, .f32, "=f,f,f", false);
+}
+pub fn mulRn(b: *Builder, x: Value, y: Value) Value {
+    return asmValue(b, "mul.rn.f32 $0, $1, $2;", &.{ x, y }, .f32, "=f,f,f", false);
+}
+
+test "canonical primitives preserve aligned barriers and runtime transaction counts" {
+    const ctx = try testContext();
+    defer ctx.deinit();
+    var b = try Builder.open(std.testing.allocator, ctx, "compatibility_primitives");
+    defer b.deinit();
+    _ = try b.declareArgs(.{});
+    const bar = b.constant(.i32, 0);
+    const phase = b.constant(.i32, 0);
+    const bytes = b.threadIdx().x.add(16);
+    b.barrierCtaSyncAligned(1, 32);
+    b.barrierClusterArriveRelaxedAligned();
+    b.barrierClusterWaitAligned();
+    b.mbarrierInit(bar, 1);
+    b.fenceMbarrierInit();
+    b.mbarrierArriveExpectTx(bar, bytes);
+    b.mbarrierArriveExpectTx(bar, 16);
+    b.mbarrierWait(bar, phase, .{});
+    _ = phase.bitXor(1);
+    b.fenceProxyAsyncShared();
+    b.fenceProxyAsyncShared();
+    b.cpAsyncBulkCommitGroup();
+    b.cpAsyncBulkWaitGroup(0, false);
+    _ = b.voteBallotSync(bytes.ne(0), null);
+    _ = b.fmax(b.constant(.f32, 1), b.constant(.f32, 2), .{});
+    const ir = try b.finish(.{ 32, 1, 1 });
+    defer std.testing.allocator.free(ir);
+    try expectContains(ir, "llvm.nvvm.barrier.cta.sync.aligned.count");
+    try expectContains(ir, "barrier.cluster.arrive.relaxed.aligned");
+    try expectContains(ir, "nvvm.mbarrier.arrive.expect_tx");
     const parsed = try mlir.Module.parse(ctx, ir);
     defer parsed.deinit();
     try std.testing.expect(parsed.operation().verify());

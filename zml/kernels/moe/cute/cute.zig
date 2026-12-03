@@ -1,8 +1,13 @@
 //! Blackwell MXFP4 and NVFP4 MoE backend with persistent CuTe GEMMs.
 
+const LocalRouting = @import("zml/kernels/moe/api").LocalRouting;
+const nn = @import("zml/nn");
+const Options = @import("zml/kernels/moe/api").Options;
+const Quantization = @import("zml/quantization").Quantization;
+const RoutingWeightPlacement = @import("zml/kernels/moe/api").RoutingWeightPlacement;
 const stdx = @import("stdx");
+const zml = @import("zml/core");
 
-const zml = @import("../../../zml.zig");
 pub const kernels = @import("sm10x/moe.zig");
 
 // `moe.zig`'s `refAllDecls` reaches this file but not its imports, so the
@@ -24,10 +29,18 @@ pub fn isNvfp4Supported(platform: *const zml.Platform) bool {
     return cc.major == 10 and cc.minor == 3;
 }
 
-pub fn validateOptions(opts: zml.moe.Options) void {
-    stdx.debug.assert(opts.activation == .swiglu, "cute backend only accepts swiglu activation, got {}", .{opts.activation});
-    stdx.debug.assert(opts.activation.swiglu.bias == null, "cute backend requires swiglu bias to be null", .{});
-    stdx.debug.assert(opts.activation.swiglu.scale == null, "cute backend requires swiglu scale to be null", .{});
+pub fn validateOptions(opts: Options) void {
+    stdx.debug.assert(opts.normalize.per_route_after_down == null, "cute backend does not support normalize.per_route_after_down", .{});
+    switch (opts.activation) {
+        .swiglu => |swiglu| {
+            stdx.debug.assert(swiglu.bias == null, "cute backend requires swiglu bias to be null", .{});
+            stdx.debug.assert(swiglu.scale == null, "cute backend requires swiglu scale to be null", .{});
+            stdx.debug.assert(opts.nvfp4_input_scale == .largest_maps_to_six, "cute backend scales calibrated NVFP4 activation blocks by amax/6", .{});
+        },
+        // NVFP4 only. Activations take calibrated scales (amax/6 blocks) or are quantized row by row.
+        .capped_swiglu => stdx.debug.assert(opts.quantize_input or opts.nvfp4_input_scale == .largest_maps_to_six, "cute backend scales calibrated NVFP4 activation blocks by amax/6", .{}),
+        else => stdx.debug.panic("cute backend only accepts swiglu and capped swiglu activations, got {}", .{opts.activation}),
+    }
 }
 
 /// MXFP4 weights are `u8` (or `i8`) packed FP4 with E8M0 block scales. NVFP4
@@ -35,14 +48,14 @@ pub fn validateOptions(opts: zml.moe.Options) void {
 /// is the per-expert multiplier dequantizing each GEMM output (it folds in
 /// the inverse of the input's global scale), and their input scale is the
 /// multiplier applied to the GEMM's input before NVFP4 quantization. Both
-/// expect block scales in the 128x4 tensor-core layout.
+/// expect block scales in the 128x4 tensor-core layout. MXFP4 gate/up rows
+/// interleave by 8 and its scale atoms are MN-major packed i32 words.
 pub fn fusedExperts(
     input: zml.Tensor,
-    ids: zml.Tensor,
-    weights: zml.Tensor,
-    gate_up: zml.nn.Linear,
-    down: zml.nn.Linear,
-    options: zml.moe.Options,
+    routing: LocalRouting,
+    gate_up: nn.Linear,
+    down: nn.Linear,
+    options: Options,
 ) zml.Tensor {
     validateOptions(options);
     stdx.debug.assert(input.dtype() == .bf16, "cute backend only supports bf16 inputs, got {}", .{input.dtype()});
@@ -57,6 +70,7 @@ pub fn fusedExperts(
             stdx.debug.assert(gate_up.weight.dtype() == .u8 or gate_up.weight.dtype() == .i8, "cute expects gate_up weight dtype to be u8 or i8, got {}", .{gate_up.weight.dtype()});
             stdx.debug.assert(down.weight.dtype() == .u8 or down.weight.dtype() == .i8, "cute expects down weight dtype to be u8 or i8, got {}", .{down.weight.dtype()});
             // Check the boundary quantizer and CuTe GEMM tile constraints.
+            stdx.debug.assert(options.activation == .swiglu, "cute MXFP4 backend only accepts swiglu activation, got {}", .{options.activation});
             kernels.validateMxfp4Shapes(down.weight.dim(1), down.weight.dim(2) * 2);
             // The SwiGLU clamp is a kernel parameter, but the routing weight is
             // multiplied in the up epilogue, before the down projection: applying it
@@ -65,42 +79,72 @@ pub fn fusedExperts(
             break :blk .mxfp4;
         },
         .nvfp4 => blk: {
-            stdx.debug.assert(!options.quantize_input, "cute NVFP4 backend always quantizes its inputs to NVFP4", .{});
             stdx.debug.assert(gq.swizzled_scales and dq.swizzled_scales, "cute NVFP4 backend expects swizzled block scales", .{});
             stdx.debug.assert(gate_up.weight.dtype() == .u8 and down.weight.dtype() == .u8, "cute NVFP4 backend expects packed u8 weights, got {} and {}", .{ gate_up.weight.dtype(), down.weight.dtype() });
             const scale = struct {
-                fn f(global: ?zml.Quantization.GlobalScale) zml.Tensor {
+                fn f(global: ?Quantization.GlobalScale) zml.Tensor {
                     return (global orelse @panic("cute NVFP4 backend requires global and input scales")).asMultiplier();
                 }
             }.f;
+            // Activations are quantized row by row when asked to; the global scales then only
+            // dequantize the weights. Otherwise they take the calibrated input scales.
+            if (options.quantize_input) {
+                stdx.debug.assert(options.activation == .capped_swiglu, "cute NVFP4 backend quantizes activations row by row around a capped swiglu, got {}", .{options.activation});
+                stdx.debug.assert(gq.input_scale == null and dq.input_scale == null, "cute NVFP4 backend quantizes activations row by row without calibrated input scales", .{});
+                break :blk .{ .nvfp4 = .{ .alpha1 = scale(gq.global_scale), .alpha2 = scale(dq.global_scale), .act = null } };
+            }
             break :blk .{ .nvfp4 = .{
                 .alpha1 = scale(gq.global_scale),
                 .alpha2 = scale(dq.global_scale),
-                .act1 = scale(gq.input_scale),
-                .act2 = scale(dq.input_scale),
+                .act = .{ scale(gq.input_scale), scale(dq.input_scale) },
             } };
         },
         else => stdx.debug.panic("cute backend only supports mxfp4 and nvfp4 quantization, got {}", .{gq.scheme}),
     };
 
-    const context: Context = .{
-        .input = input,
-        .ids = ids,
-        .weights = weights,
-        .w1 = gate_up.weight,
-        .s1 = gq.scales,
-        .w2 = down.weight,
-        .s2 = dq.scales,
-        .topk = ids.dim(.topk),
-        .swiglu_limit = options.activation.swiglu.limit,
-        .routing_weight_placement = options.routing_weight_placement,
-        .format = format,
-        .expert_parallel = gate_up.weight.shape().partition(.expert).isSharded(),
-    };
-    return if (context.expert_parallel)
-        zml.ops.manualComputation(Context.body, context, input.shape())
-    else
-        context.body(input.shape());
+    const hidden = down.weight.dim(1);
+    // The gate and up rows count the intermediate values; the down projection may pad them.
+    const intermediate = @divExact(gate_up.weight.dim(1), 2);
+    const topk = routing.ids.dim(.topk);
+    const experts = gate_up.weight.dim(.expert);
+    const ids = routing.localIds().convert(.i32).reshape(.{ .token = .auto, .topk = topk });
+    const tokens = ids.dim(.token);
+    const routing_weights = routing.weights.convert(.f32).reshape(.{ tokens, topk });
+
+    return switch (format) {
+        .mxfp4 => kernels.forwardMxfp4(tokens, hidden, down.weight.dim(2) * 2, experts, topk, options.activation.swiglu.limit, .{
+            .x = input.reshape(.{ tokens, hidden }),
+            .routing_weights = routing_weights,
+            .w1 = gate_up.weight,
+            .s1 = gq.scales,
+            .w2 = down.weight,
+            .s2 = dq.scales,
+            .ids = ids,
+        }, null),
+        .nvfp4 => |f| kernels.forwardNvfp4(tokens, hidden, intermediate, experts, topk, .{
+            .x = input.reshape(.{ tokens, hidden }),
+            .routing_weights = routing_weights,
+            .ids = ids,
+            .w1 = gate_up.weight,
+            .s1 = gq.scales,
+            .w2 = down.weight,
+            .s2 = dq.scales,
+            // `alpha` is per expert; `act` is one scale shared by every
+            // expert, which the kernels read per expert.
+            .alpha1 = f.alpha1.reshape(.{experts}),
+            .alpha2 = f.alpha2.reshape(.{experts}),
+            .act1 = if (f.act) |act| act[0].reshape(.{}).broad(.init(.{experts}, .f32)) else f.alpha1.reshape(.{experts}),
+            .act2 = if (f.act) |act| act[1].reshape(.{}).broad(.init(.{experts}, .f32)) else f.alpha2.reshape(.{experts}),
+        }, switch (options.activation) {
+            .swiglu => |swiglu| .{ .swiglu_limit = swiglu.limit, .routing_weight_placement = options.routing_weight_placement },
+            .capped_swiglu => |caps| .{
+                .routing_weight_placement = options.routing_weight_placement,
+                .capped = .{ .gate_cap = caps.gate_cap, .up_cap = caps.up_cap },
+                .row_scaled = if (f.act == null) .{ .strategy = options.nvfp4_input_scale, .activation = .{ .gate_cap = caps.gate_cap, .up_cap = caps.up_cap } } else null,
+            },
+            else => unreachable,
+        }),
+    }.reshape(input.shape().dims()).withTags(input.shape());
 }
 
 /// The format-specific tensors: NVFP4's per-expert global scales. They stay
@@ -111,73 +155,7 @@ const Format = union(enum) {
     nvfp4: struct {
         alpha1: zml.Tensor,
         alpha2: zml.Tensor,
-        act1: zml.Tensor,
-        act2: zml.Tensor,
+        /// The calibrated input scales of the two GEMMs; null quantizes activations row by row.
+        act: ?[2]zml.Tensor,
     },
-};
-
-const Context = struct {
-    input: zml.Tensor,
-    ids: zml.Tensor,
-    weights: zml.Tensor,
-    w1: zml.Tensor,
-    s1: zml.Tensor,
-    w2: zml.Tensor,
-    s2: zml.Tensor,
-    topk: i64,
-    swiglu_limit: ?f32,
-    routing_weight_placement: zml.moe.RoutingWeightPlacement,
-    format: Format,
-    expert_parallel: bool,
-
-    fn body(self: Context, _: zml.Shape) zml.Tensor {
-        const experts = self.w1.dim(.expert);
-        const hidden = self.w2.dim(1);
-        const intermediate = self.w2.dim(2) * 2;
-        const tokens = self.input.dim(.t);
-        var ids = self.ids.convert(.i32);
-        const routing_weights = self.weights.convert(.f32);
-        if (self.expert_parallel) {
-            const partition_id = zml.ops.partitionId().convert(.i32);
-            const expert_start = partition_id.scale(experts);
-            const expert_end = expert_start.addConstant(experts);
-            // Routes of other ranks get expert -1 and are not computed here.
-            const local = ids.cmp(.GE, expert_start).logical(.AND, ids.cmp(.LT, expert_end));
-            ids = local.select(ids.sub(expert_start), .scalar(-1, .i32));
-        }
-        const result = switch (self.format) {
-            .mxfp4 => kernels.forwardMxfp4(tokens, hidden, intermediate, experts, self.topk, self.swiglu_limit, .{
-                .x = self.input,
-                .routing_weights = routing_weights,
-                .w1 = self.w1,
-                .s1 = self.s1,
-                .w2 = self.w2,
-                .s2 = self.s2,
-                .ids = ids,
-            }, null),
-            .nvfp4 => |f| kernels.forwardNvfp4(tokens, hidden, intermediate, experts, self.topk, .{
-                .x = self.input,
-                .routing_weights = routing_weights,
-                .ids = ids,
-                .w1 = self.w1,
-                .s1 = self.s1,
-                .w2 = self.w2,
-                .s2 = self.s2,
-                // `alpha` is per expert; `act` is one scale shared by every
-                // expert, which the kernels read per expert.
-                .alpha1 = f.alpha1.reshape(.{experts}),
-                .alpha2 = f.alpha2.reshape(.{experts}),
-                .act1 = f.act1.reshape(.{}).broad(.init(.{experts}, .f32)),
-                .act2 = f.act2.reshape(.{}).broad(.init(.{experts}, .f32)),
-            }, .{
-                .swiglu_limit = self.swiglu_limit,
-                .routing_weight_placement = self.routing_weight_placement,
-            }),
-        }.withTags(self.input.shape());
-
-        return if (self.expert_parallel)
-            zml.ops.allReduce(result, zml.Tensor.add)
-        else
-            result;
-    }
 };

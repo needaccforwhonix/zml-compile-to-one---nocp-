@@ -13,7 +13,9 @@ zig_library(
         "lib/utils.zig",
         "pages/detail.zig",
         "pages/detail/detail_common.zig",
+        "pages/detail/furiosa_detail.zig",
         "pages/detail/gpu_detail.zig",
+        "pages/detail/metal_detail.zig",
         "pages/detail/neuron_detail.zig",
         "pages/detail/tpu_detail.zig",
         "pages/overview.zig",
@@ -40,17 +42,14 @@ zig_library(
         "assets/nvidia.png",
         "assets/tpu.png",
     ],
-    visibility = ["//visibility:public"],
+    tags = ["manual"],
+    visibility = ["//bin/zml-smi:__subpackages__"],
     deps = [
         "//bazel/stamp:zig",
-        "//bin/zml-smi/info",
-        "//bin/zml-smi/utils:double_buffer",
-        "//zml:logo",
+        "//bin/zml-smi/smi",
+        "//zml/logo",
         "@libvaxis//:vaxis",
-    ] + select({
-        "@platforms//os:macos": ["//bin/zml-smi/platforms/macos"],
-        "//conditions:default": ["//bin/zml-smi/platforms/linux"],
-    }),
+    ],
 )
 
 zig_test(

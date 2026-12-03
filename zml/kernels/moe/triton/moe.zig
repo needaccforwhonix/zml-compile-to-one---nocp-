@@ -7,7 +7,12 @@
 
 const std = @import("std");
 
-const zml = @import("../../../zml.zig");
+const Activation = @import("zml/kernels/moe/api").Activation;
+const quantization = @import("zml/quantization");
+const Nvfp4QuantizationStrategy = quantization.Nvfp4QuantizationStrategy;
+const Quantization = quantization.Quantization;
+const RoutingWeightPlacement = @import("zml/kernels/moe/api").RoutingWeightPlacement;
+const zml = @import("zml/core");
 const tri = zml.kernel.triton;
 const Builder = tri.Builder;
 const Value = tri.Value;
@@ -21,6 +26,26 @@ fn blockFloor16(v: Value) Value {
     return v.div(16).mul(16);
 }
 
+/// Round a finite, clamped FP32 value to FP8. An I8 destination holds the E4M3FN bits.
+fn toFp8(b: *Builder, x: Value, storage_dtype: DType) Value {
+    if (storage_dtype != .i8) return x.to(storage_dtype);
+
+    // HACK: Assumed to be f8e4m3fn on platform that don't support FP8 such as Intel B70
+    const magnitude = x.abs();
+    const bits = magnitude.bitCast(.i32);
+    const mantissa_lsb = bits.div(0x100000).bitAnd(1);
+    const normal = bits.add(0x7ffff).add(mantissa_lsb).div(0x100000).sub((127 - 7) * 8);
+
+    const units = magnitude.mul(512.0);
+    const truncated = units.to(.i32);
+    const fraction = units.sub(truncated.to(.f32));
+    const round_up = fraction.gt(0.5).bitOr(fraction.eq(0.5).bitAnd(truncated.bitAnd(1).ne(0)));
+    const subnormal = truncated.add(round_up.to(.i32));
+
+    const sign = x.bitCast(.i32).lt(0).to(.i32).mul(128);
+    return b.select(magnitude.lt(0x1p-6), subnormal, normal).bitOr(sign).to(.i8);
+}
+
 // =============================================================================
 // per_token_group_quant_fp8
 // =============================================================================
@@ -30,10 +55,11 @@ fn blockFloor16(v: Value) Value {
 pub const PerTokenGroupQuantFp8 = struct {
     pub const Cfg = struct {
         input_dtype: DType,
+        /// I8 stores E4M3FN bytes for MXFP8.
         output_dtype: DType,
         scale_dtype: DType,
         block: usize,
-        quant_scheme: zml.Quantization.Scheme,
+        quant_scheme: Quantization.Scheme,
     };
     pub const Kernel = tri.Kernel(Cfg, .{
         .name = "per_token_group_quant_fp8",
@@ -42,24 +68,28 @@ pub const PerTokenGroupQuantFp8 = struct {
         .run = run,
     });
     fn run(b: *Builder, cfg: Cfg) tri.FinishError!void {
+        const out_dt = cfg.output_dtype;
+        const scale_dt = cfg.scale_dtype;
+        const fp8_max: f32 = switch (out_dt) {
+            .f8e4m3fn => 448.0,
+            .f8e4m3fnuz => 224.0,
+            // HACK: Assumed to be f8e4m3fn on platform that don't support FP8 such as Intel B70
+            .i8 => if (cfg.quant_scheme == .mxfp8) 448.0 else return error.InvalidMlir,
+            else => return error.InvalidMlir,
+        };
+        if (cfg.quant_scheme == .mxfp8 and scale_dt != .i8) return error.InvalidMlir;
+
         const a = try b.declareArgs(.{
             .y_ptr = .{ .ptr = cfg.input_dtype },
             .group_size_ptr = .{ .ptr = .i64 },
             .y_num_columns_ptr = .{ .ptr = .i64 },
             .y_row_stride_ptr = .{ .ptr = .i64 },
             .eps_ptr = .{ .ptr = .f32 },
-            .y_q_ptr = .{ .ptr = cfg.output_dtype },
-            .y_s_ptr = .{ .ptr = cfg.scale_dtype },
+            .y_q_ptr = .{ .ptr = out_dt },
+            .y_s_ptr = .{ .ptr = scale_dt },
         });
 
         const block: i64 = @intCast(cfg.block);
-        const out_dt = cfg.output_dtype;
-        const fp8_max: f32 = switch (out_dt) {
-            .f8e4m3fn => 448.0,
-            .f8e4m3fnuz => 224.0,
-            else => return error.InvalidMlir,
-        };
-        const scale_dt = cfg.scale_dtype;
 
         const group_size = b.load(a.group_size_ptr);
         const y_num_columns = b.load(a.y_num_columns_ptr);
@@ -105,22 +135,15 @@ pub const PerTokenGroupQuantFp8 = struct {
         // scale_raw = _absmax * (1.0 / fp8_max)
         const scale_raw = absmax.mul(1.0 / fp8_max);
         const y_s: Value, const stored_scale: Value = switch (cfg.quant_scheme) {
-            .mxfp8 => blk: {
-                const exponent = b.ceil(b.log2(scale_raw));
-                // E8M0 stores the biased exponent as a byte.
-                break :blk .{ b.exp2(exponent), exponent.add(127).to(.i32).to(.i8) };
-            },
             .fp8_per_channel, .fp8_per_tensor, .fp8_block128 => .{ scale_raw, scale_raw.to(scale_dt) },
-            .fp8_block32 => blk: {
-                // Match quantizeBlockFp8(..., .f8e8m0), but store the scales as FP32 here.
-                // It is unclear whether power-of-two scaling is best for this kernel,
-                // but it keeps activation quantization consistent with that function.
-                // Round up from the FP32 bits, including values just above a power of two.
+            .mxfp8, .fp8_block32 => blk: {
+                // Epsilon keeps scale_raw normal. Round up from its FP32 bits
+                // so values just above a power of two do not round down.
                 const bits = scale_raw.bitCast(.i32);
-                const exponent = bits.div(0x800000);
-                const fractional = bits.bitAnd(0x7fffff).ne(0).to(.i32);
-                const scale = exponent.add(fractional).mul(0x800000).bitCast(.f32);
-                break :blk .{ scale, scale.to(scale_dt) };
+                const exponent = bits.add(0x7fffff).div(0x800000);
+                const scale = exponent.mul(0x800000).bitCast(.f32);
+                // MXFP8 stores the biased exponent as an E8M0 byte.
+                break :blk .{ scale, if (cfg.quant_scheme == .mxfp8) exponent.to(.i8) else scale.to(scale_dt) };
             },
             .mxfp4, .nvfp4 => unreachable,
         };
@@ -132,7 +155,7 @@ pub const PerTokenGroupQuantFp8 = struct {
             b.splat(-fp8_max, &.{block}),
             b.splat(fp8_max, &.{block}),
         );
-        const y_q = clamped.to(out_dt);
+        const y_q = toFp8(b, clamped, out_dt);
 
         const y_q_ptrs = y_q_ptr_shifted.addPtr(cols_i64);
         b.storeOpts(y_q_ptrs, y_q, .{ .mask = mask });
@@ -187,12 +210,90 @@ fn writeZerosToOutput(
 // fused_moe_kernel
 // =============================================================================
 
-/// Routed GEMM supporting BF16, MXFP4, MXFP8, and per-tensor, per-channel, or
+fn decodeE4m3(b: *Builder, bytes: Value) Value {
+    const code = bytes.to(.i32);
+    const magnitude = code.bitAnd(0x7f);
+    const exponent = magnitude.div(8);
+    const mantissa = magnitude.bitAnd(7);
+    const normal = exponent.add(127 - 7).mul(0x800000).bitOr(mantissa.mul(0x100000));
+    const subnormal = mantissa.to(.f32).mul(0x1p-9).bitCast(.i32);
+    const decoded = b.select(exponent.eq(0), subnormal, normal);
+    const nan = b.full(code.shape().constSlice(), 0x7fc00000, .i32);
+    const sign = code.bitAnd(0x80).mul(0x1000000);
+    return b.select(magnitude.eq(0x7f), nan, decoded).bitOr(sign).bitCast(.f32);
+}
+
+fn decodeE8m0(b: *Builder, bytes: Value) Value {
+    const exponent = bytes.to(.i32).bitAnd(0xff);
+    const shape = exponent.shape().constSlice();
+    const bits = b.select(exponent.eq(0), b.full(shape, 0x400000, .i32), exponent.mul(0x800000));
+    return b.select(exponent.eq(255), b.full(shape, 0x7fc00000, .i32), bits).bitCast(.f32);
+}
+
+fn decodePackedE2m1(b: *Builder, encoded: Value) Value {
+    const bytes = encoded.to(.i32).bitAnd(0xff);
+    // The low nibble holds the lower K index.
+    const codes = b.join(bytes.bitAnd(15), bytes.div(16));
+    const magnitude = codes.bitAnd(7);
+    const normal = magnitude.div(2).add(126).mul(0x800000).bitOr(magnitude.bitAnd(1).mul(0x400000));
+    const subnormal = magnitude.mul(0x3f000000);
+    const sign = codes.bitAnd(8).mul(0x10000000);
+    return b.select(magnitude.lt(2), subnormal, normal).bitOr(sign).bitCast(.f32);
+}
+
+/// Values in [row, K] order, with one scale per block along K.
+const ScaledTile = struct { values: Value, scales: Value };
+
+fn applyBlockScalesAsBf16(b: *Builder, tile: ScaledTile, group_size: i64) Value {
+    const rows = tile.scales.shape().get(0);
+    const groups = tile.scales.shape().get(1);
+    const shape = [_]i64{ rows, groups, group_size };
+    const scaled = b.reshape(tile.values, &shape).mul(b.broadcastTo(tile.scales.expandDims(2), &shape));
+    return b.reshape(scaled.to(.bf16), &.{ rows, groups * group_size });
+}
+
+fn nvfp4TileAsBf16(b: *Builder, tile: ScaledTile) Value {
+    return applyBlockScalesAsBf16(b, .{
+        .values = decodePackedE2m1(b, tile.values),
+        .scales = decodeE4m3(b, tile.scales),
+    }, quantization.nvfp4_block_size);
+}
+
+/// The row and expert scales are applied in the epilogue.
+fn nvfp4DotAsBf16(b: *Builder, input: ScaledTile, weight: ScaledTile, acc: Value) Value {
+    const lhs = nvfp4TileAsBf16(b, input);
+    const rhs = nvfp4TileAsBf16(b, weight);
+    return b.dot(lhs, b.trans(rhs, &.{ 1, 0 }), acc);
+}
+
+fn mxfp4DotAsBf16(b: *Builder, input: Value, weight: ScaledTile, acc: Value) Value {
+    const rhs = applyBlockScalesAsBf16(b, .{
+        .values = decodePackedE2m1(b, weight.values),
+        .scales = decodeE8m0(b, weight.scales),
+    }, quantization.mx_block_size);
+    return b.dot(input, b.trans(rhs, &.{ 1, 0 }), acc);
+}
+
+fn mxfp8TileAsBf16(b: *Builder, tile: ScaledTile) Value {
+    return applyBlockScalesAsBf16(b, .{
+        .values = decodeE4m3(b, tile.values),
+        .scales = decodeE8m0(b, tile.scales),
+    }, quantization.mx_block_size);
+}
+
+fn mxfp8DotAsBf16(b: *Builder, input: Value, input_scales: ?Value, weight: ScaledTile, acc: Value) Value {
+    const lhs = if (input_scales) |scales| mxfp8TileAsBf16(b, .{ .values = input, .scales = scales }) else input;
+    const rhs = mxfp8TileAsBf16(b, weight);
+    return b.dot(lhs, b.trans(rhs, &.{ 1, 0 }), acc);
+}
+
+/// Routed GEMM supporting BF16, MXFP4, MXFP8, NVFP4, and per-tensor, per-channel, or
 /// 128x128 block-scaled FP8 weights.
 pub const FusedMoe = struct {
     pub const Cfg = struct {
         a_dtype: DType,
         b_dtype: DType,
+        b_ptr_divisibility: u32,
         c_dtype: DType,
         a_scale_dtype: ?DType,
         b_scale_dtype: ?DType,
@@ -205,8 +306,35 @@ pub const FusedMoe = struct {
         top_k: usize,
         naive_block_assignment: bool,
         compute_type: DType,
-        quant_scheme: ?zml.Quantization.Scheme,
+        quant_scheme: ?Quantization.Scheme,
+        dequantize_to_bf16: bool,
+        /// The values behind the dimension and stride pointers, when the graph knows them:
+        /// the kernel then folds them instead of loading them in every program.
+        dims: ?Dims = null,
     };
+
+    pub const Dims = struct {
+        n: i64,
+        k: i64,
+        em: i64,
+        num_valid_tokens: i64,
+        stride_am: i64,
+        stride_be: i64,
+        stride_bn: i64,
+        stride_cm: i64,
+        stride_asm: i64,
+        stride_ask: i64,
+        stride_bse: i64,
+        stride_bsk: i64,
+        stride_bsn: i64,
+        stride_bbe: i64,
+        stride_bbn: i64,
+
+        fn value(b: *Builder, dims: ?Dims, comptime field: []const u8, ptr: Value) Value {
+            return if (dims) |known| b.constant(.i64, @field(known, field)) else b.load(ptr);
+        }
+    };
+
     pub const Kernel = tri.Kernel(Cfg, .{
         .name = "fused_moe_kernel",
         .inputs = &.{
@@ -231,9 +359,30 @@ pub const FusedMoe = struct {
             return error.InvalidMlir;
         }
 
+        if (cfg.quant_scheme == .nvfp4 and (cfg.block_size_k % 32 != 0 or cfg.a_scale_dtype == null or cfg.b_scale_dtype == null)) {
+            log.err("fused_moe_kernel: NVFP4 requires BLOCK_SIZE_K divisible by 32 and block scales for both operands", .{});
+            return error.InvalidMlir;
+        }
+
+        if (cfg.dequantize_to_bf16) {
+            const scheme = cfg.quant_scheme orelse return error.InvalidMlir;
+            const byte_input = cfg.a_dtype == .i8 and cfg.a_scale_dtype == .i8;
+            const bf16_input = cfg.a_dtype == .bf16 and cfg.a_scale_dtype == null;
+            const valid_input = switch (scheme) {
+                .nvfp4 => byte_input,
+                .mxfp4 => bf16_input,
+                .mxfp8 => byte_input or bf16_input,
+                else => false,
+            };
+            if (!valid_input or cfg.b_dtype != .i8 or cfg.b_scale_dtype != .i8) {
+                log.err("fused_moe_kernel: invalid operands for {s} BF16 dot: input {any}, input scales {any}, weights {any}, weight scales {any}", .{ @tagName(scheme), cfg.a_dtype, cfg.a_scale_dtype, cfg.b_dtype, cfg.b_scale_dtype });
+                return error.InvalidMlir;
+            }
+        }
+
         const a = try b.declareArgs(.{
             .a_ptr = .{ .ptr = cfg.a_dtype },
-            .b_ptr = .{ .ptr = cfg.b_dtype },
+            .b_ptr = .{ .ptr_opts = .{ .dtype = cfg.b_dtype, .divisibility = cfg.b_ptr_divisibility } },
             // The fixed signature requires concrete pointer types even for absent,
             // unused inputs. FP32 matches the caller's placeholder tensors.
             .b_bias_ptr = .{ .ptr = cfg.b_bias_dtype orelse .f32 },
@@ -264,22 +413,28 @@ pub const FusedMoe = struct {
         const block_size_m: i64 = @intCast(cfg.block_size_m);
         const block_size_n: i64 = @intCast(cfg.block_size_n);
         const block_size_k: i64 = @intCast(cfg.block_size_k);
-        const weight_packing: i64 = if (cfg.quant_scheme == .mxfp4) 2 else 1;
+        // K values per byte of each operand: FP4 packs two, and NVFP4 activations are FP4 like the weights.
+        const weight_packing: i64, const input_packing: i64 = if (cfg.quant_scheme) |scheme| switch (scheme) {
+            .nvfp4 => .{ 2, 2 },
+            .mxfp4 => .{ 2, 1 },
+            .mxfp8, .fp8_per_channel, .fp8_per_tensor, .fp8_block128, .fp8_block32 => .{ 1, 1 },
+        } else .{ 1, 1 };
         const block_size_bk = @divExact(block_size_k, weight_packing);
+        const block_size_ak = @divExact(block_size_k, input_packing);
         const group_size_m: i64 = @intCast(cfg.group_size_m);
         const top_k: i64 = @intCast(cfg.top_k);
         const compute_type = cfg.compute_type;
 
         // Matrix dimensions, strides, and padded routing capacity are checked
         // for 16-element alignment by the caller.
-        const n_raw = b.load(a.N_ptr);
-        const k_raw = b.load(a.K_ptr);
-        const em_raw = b.load(a.EM_ptr);
-        const num_valid_tokens = b.load(a.num_valid_tokens_ptr);
-        const stride_am_raw = b.load(a.stride_am_ptr);
-        const stride_be_raw = b.load(a.stride_be_ptr);
-        const stride_bn_raw = b.load(a.stride_bn_ptr);
-        const stride_cm_raw = b.load(a.stride_cm_ptr);
+        const n_raw = Dims.value(b, cfg.dims, "n", a.N_ptr);
+        const k_raw = Dims.value(b, cfg.dims, "k", a.K_ptr);
+        const em_raw = Dims.value(b, cfg.dims, "em", a.EM_ptr);
+        const num_valid_tokens = Dims.value(b, cfg.dims, "num_valid_tokens", a.num_valid_tokens_ptr);
+        const stride_am_raw = Dims.value(b, cfg.dims, "stride_am", a.stride_am_ptr);
+        const stride_be_raw = Dims.value(b, cfg.dims, "stride_be", a.stride_be_ptr);
+        const stride_bn_raw = Dims.value(b, cfg.dims, "stride_bn", a.stride_bn_ptr);
+        const stride_cm_raw = Dims.value(b, cfg.dims, "stride_cm", a.stride_cm_ptr);
         const n_block = blockFloor16(n_raw);
         const k_block = blockFloor16(k_raw);
         const em_block = blockFloor16(em_raw);
@@ -355,10 +510,16 @@ pub const FusedMoe = struct {
 
         // CSE `pid_n * BLOCK_SIZE_N` so it reuses across offs_bn / offs_cn.
         const pid_n_block_n = pid_n.mul(block_size_n);
-        const offs_bn = pid_n_block_n.add(b.arange(0, block_size_n, .i64)).rem(n_block);
+        // Whole tiles need neither the wrap-around nor the masks of partial ones.
+        const whole_n = if (cfg.dims) |dims| @mod(dims.n, block_size_n) == 0 else false;
+        const whole_k = if (cfg.dims) |dims| @mod(dims.k, block_size_k) == 0 else false;
+        const offs_bn = if (whole_n)
+            pid_n_block_n.add(b.arange(0, block_size_n, .i64))
+        else
+            pid_n_block_n.add(b.arange(0, block_size_n, .i64)).rem(n_block);
 
         // offs_k stays i32 through expand_dims; extsi to i64 happens on the 2D form.
-        const offs_k_i32 = b.arange(0, block_size_k, .i32);
+        const offs_k_i32 = b.arange(0, block_size_ak, .i32);
 
         // a_ptrs: `offs_token[:, None] // top_k * stride_am + offs_k[None, :]`.
         // (stride_ak == 1 here, so `* stride_ak` folds away.) Build with explicit
@@ -366,8 +527,8 @@ pub const FusedMoe = struct {
         const offs_token_col = b.expandDims(offs_token, 1);
         const am_col = offs_token_col.div(top_k).mul(stride_am_block);
         const offs_k_row = b.expandDims(offs_k_i32, 0).to(.i64);
-        const am_term = b.broadcastTo(am_col, &.{ block_size_m, block_size_k });
-        const ak_term = b.broadcastTo(offs_k_row, &.{ block_size_m, block_size_k });
+        const am_term = b.broadcastTo(am_col, &.{ block_size_m, block_size_ak });
+        const ak_term = b.broadcastTo(offs_k_row, &.{ block_size_m, block_size_ak });
         const a_ptrs_init = a.a_ptr.addPtr(am_term.add(ak_term));
 
         // b_ptrs: `b_ptr + off_experts * stride_be` (scalar addptr) THEN
@@ -375,7 +536,7 @@ pub const FusedMoe = struct {
         // addptr) — matches Python's left-to-right evaluation. Defer extsi
         // for offs_k to after offs_bn's expand_dims/mul (Python emit order).
         const b_ptr_shifted = a.b_ptr.addPtr(off_experts.mul(stride_be_block));
-        // MXFP4 packs two K values per byte; activation K remains unpacked.
+        // MXFP4 and NVFP4 weights pack two K values per byte.
         const offs_bk_i32 = b.arange(0, block_size_bk, .i32);
         const offs_k_col_i32 = b.expandDims(offs_bk_i32, 1);
         const offs_bn_row = b.expandDims(offs_bn, 0);
@@ -402,56 +563,83 @@ pub const FusedMoe = struct {
             // mask_a = token_mask[:, None] & (offs_k[None, :] < k_remaining).
             const token_mask_col_a = b.expandDims(token_mask, 1);
             const offs_k_row_a = b.expandDims(offs_k_i32, 0).to(.i64);
-            const offs_k_lt_a = offs_k_row_a.lt(b.splat(k_remaining, &.{ 1, block_size_k }));
-            const token_mask_full_a = b.broadcastTo(token_mask_col_a, &.{ block_size_m, block_size_k });
-            const offs_k_lt_a_full = b.broadcastTo(offs_k_lt_a, &.{ block_size_m, block_size_k });
-            const mask_a = token_mask_full_a.bitAnd(offs_k_lt_a_full);
+            const k_remaining_a = if (input_packing == 1) k_remaining else k_remaining.cdiv(input_packing);
+            const offs_k_lt_a = offs_k_row_a.lt(b.splat(k_remaining_a, &.{ 1, block_size_ak }));
+            const token_mask_full_a = b.broadcastTo(token_mask_col_a, &.{ block_size_m, block_size_ak });
+            const offs_k_lt_a_full = b.broadcastTo(offs_k_lt_a, &.{ block_size_m, block_size_ak });
+            const mask_a = if (whole_k) token_mask_full_a else token_mask_full_a.bitAnd(offs_k_lt_a_full);
 
             const a_val = b.loadOpts(a_ptrs, .{
                 .mask = mask_a,
-                .other = b.zeros(&.{ block_size_m, block_size_k }, cfg.a_dtype),
+                .other = b.zeros(&.{ block_size_m, block_size_ak }, cfg.a_dtype),
             });
 
             const offs_k_col_b = b.expandDims(offs_bk_i32, 1).to(.i64);
             const offs_k_lt_b = offs_k_col_b.lt(b.splat(k_remaining.cdiv(weight_packing), &.{ block_size_bk, 1 }));
             const mask_b = b.broadcastTo(offs_k_lt_b, &.{ block_size_bk, block_size_n });
 
-            const b_val = b.loadOpts(b_ptrs, .{
+            const b_val = if (whole_k) b.load(b_ptrs) else b.loadOpts(b_ptrs, .{
                 .mask = mask_b,
                 .other = b.zeros(&.{ block_size_bk, block_size_n }, cfg.b_dtype),
             });
 
             const new_acc = if (cfg.quant_scheme) |scheme| switch (scheme) {
-                .mxfp4, .mxfp8 => scaled: {
-                    const scale_k = @divExact(block_size_k, 32);
+                .mxfp4, .mxfp8, .nvfp4 => scaled: {
+                    // NVFP4 has one E4M3 scale per 16 values, MX formats one E8M0 scale per 32.
+                    const nvfp4 = scheme == .nvfp4;
+                    const group: i64 = if (nvfp4) quantization.nvfp4_block_size else quantization.mx_block_size;
+                    const scale_k = @divExact(block_size_k, group);
                     const groups = k_iter.mul(scale_k).add(b.arange(0, scale_k, .i64));
-                    const stride_bse = b.load(a.stride_bse_ptr);
-                    const stride_bsk = b.load(a.stride_bsk_ptr);
-                    const stride_bsn = b.load(a.stride_bsn_ptr);
+                    const stride_bse = Dims.value(b, cfg.dims, "stride_bse", a.stride_bse_ptr);
+                    const stride_bsk = Dims.value(b, cfg.dims, "stride_bsk", a.stride_bsk_ptr);
+                    const stride_bsn = Dims.value(b, cfg.dims, "stride_bsn", a.stride_bsn_ptr);
                     // dot_scaled expects RHS scales in [N, K/32] order.
                     const rows = off_experts.mul(stride_bse).add(offs_bn.mul(stride_bsn)).expandDims(1);
                     const cols = groups.mul(stride_bsk).expandDims(0);
                     const offsets = b.broadcastTo(rows, &.{ block_size_n, scale_k })
                         .add(b.broadcastTo(cols, &.{ block_size_n, scale_k }));
                     const n_mask = b.broadcastTo(offs_bn.lt(n_block).expandDims(1), &.{ block_size_n, scale_k });
-                    const k_mask = b.broadcastTo(groups.lt(k_block.cdiv(32)).expandDims(0), &.{ block_size_n, scale_k });
-                    const scales = b.loadOpts(a.b_scale_ptr.addPtr(offsets), .{
+                    const k_mask = b.broadcastTo(groups.lt(k_block.cdiv(group)).expandDims(0), &.{ block_size_n, scale_k });
+                    const scales = if (whole_n and whole_k) b.load(a.b_scale_ptr.addPtr(offsets)) else b.loadOpts(a.b_scale_ptr.addPtr(offsets), .{
                         .mask = n_mask.bitAnd(k_mask),
-                        .other = b.full(&.{ block_size_n, scale_k }, 127, .i8),
+                        .other = if (nvfp4) b.zeros(&.{ block_size_n, scale_k }, cfg.b_scale_dtype.?) else b.full(&.{ block_size_n, scale_k }, 127, .i8),
                     });
                     const a_scales: ?Value = if (cfg.a_scale_dtype != null) input_scales: {
-                        const a_rows = offs_token.div(top_k).mul(b.load(a.stride_asm_ptr)).expandDims(1);
-                        const a_cols = groups.mul(b.load(a.stride_ask_ptr)).expandDims(0);
+                        const a_rows = offs_token.div(top_k).mul(Dims.value(b, cfg.dims, "stride_asm", a.stride_asm_ptr)).expandDims(1);
+                        const a_cols = groups.mul(Dims.value(b, cfg.dims, "stride_ask", a.stride_ask_ptr)).expandDims(0);
                         const a_offsets = b.broadcastTo(a_rows, &.{ block_size_m, scale_k })
                             .add(b.broadcastTo(a_cols, &.{ block_size_m, scale_k }));
                         const a_mask = b.broadcastTo(token_mask.expandDims(1), &.{ block_size_m, scale_k })
-                            .bitAnd(b.broadcastTo(groups.lt(k_block.cdiv(32)).expandDims(0), &.{ block_size_m, scale_k }));
+                            .bitAnd(b.broadcastTo(groups.lt(k_block.cdiv(group)).expandDims(0), &.{ block_size_m, scale_k }));
                         break :input_scales b.loadOpts(a.a_scale_ptr.addPtr(a_offsets), .{
                             .mask = a_mask,
-                            .other = b.full(&.{ block_size_m, scale_k }, 127, .i8),
+                            .other = if (nvfp4) b.zeros(&.{ block_size_m, scale_k }, cfg.a_scale_dtype.?) else b.full(&.{ block_size_m, scale_k }, 127, .i8),
                         });
                     } else null;
-                    break :scaled b.dotScaledOpts(a_val, b_val, acc, a_scales, scales, if (a_scales != null) .e4m3 else .bf16, if (scheme == .mxfp4) .e2m1 else .e4m3, .{});
+                    if (cfg.dequantize_to_bf16) {
+                        const weight: ScaledTile = .{ .values = b.trans(b_val, &.{ 1, 0 }), .scales = scales };
+                        break :scaled switch (scheme) {
+                            .nvfp4 => nvfp4DotAsBf16(b, .{ .values = a_val, .scales = a_scales orelse return error.InvalidMlir }, weight, acc),
+                            .mxfp4 => mxfp4DotAsBf16(b, a_val, weight, acc),
+                            .mxfp8 => mxfp8DotAsBf16(b, a_val, a_scales, weight, acc),
+                            else => unreachable,
+                        };
+                    }
+                    break :scaled b.dotScaledOpts(
+                        a_val,
+                        b_val,
+                        acc,
+                        a_scales,
+                        scales,
+                        // NVFP4 activations are FP4 like the weights; MX activations are BF16, or E4M3 once quantized.
+                        if (nvfp4) .e2m1 else if (a_scales != null) .e4m3 else .bf16,
+                        switch (scheme) {
+                            .mxfp4, .nvfp4 => .e2m1,
+                            .mxfp8 => .e4m3,
+                            else => unreachable,
+                        },
+                        .{},
+                    );
                 },
                 .fp8_per_channel, .fp8_per_tensor => b.dotOpts(a_val, if (cfg.a_scale_dtype != null) b_val else b_val.to(.bf16), acc, .{
                     .input_precision = .tf32,
@@ -461,9 +649,9 @@ pub const FusedMoe = struct {
                     // Activation scales are [token, K/block] and weight scales are
                     // [expert, N/block, K/block]. Compute their addresses from the
                     // loop index; activation scales are optional.
-                    const stride_bse = b.load(a.stride_bse_ptr);
-                    const stride_bsk = b.load(a.stride_bsk_ptr);
-                    const stride_bsn = b.load(a.stride_bsn_ptr);
+                    const stride_bse = Dims.value(b, cfg.dims, "stride_bse", a.stride_bse_ptr);
+                    const stride_bsk = Dims.value(b, cfg.dims, "stride_bsk", a.stride_bsk_ptr);
+                    const stride_bsn = Dims.value(b, cfg.dims, "stride_bsn", a.stride_bsn_ptr);
                     const b_scale_ptrs = a.b_scale_ptr.addPtr(
                         off_experts.mul(stride_bse)
                             .add(offs_bn.div(fp8_block_size).mul(stride_bsn))
@@ -480,8 +668,8 @@ pub const FusedMoe = struct {
                     var scaled_dot = dot.mul(b_s.expandDims(0));
                     if (cfg.a_scale_dtype) |dtype| {
                         const a_scale_ptrs = a.a_scale_ptr.addPtr(
-                            offs_token.div(top_k).mul(b.load(a.stride_asm_ptr))
-                                .add(k_iter.mul(b.load(a.stride_ask_ptr))),
+                            offs_token.div(top_k).mul(Dims.value(b, cfg.dims, "stride_asm", a.stride_asm_ptr))
+                                .add(k_iter.mul(Dims.value(b, cfg.dims, "stride_ask", a.stride_ask_ptr))),
                         );
                         const a_s = b.loadOpts(a_scale_ptrs, .{
                             .mask = token_mask,
@@ -491,15 +679,14 @@ pub const FusedMoe = struct {
                     }
                     break :scaled acc.add(scaled_dot);
                 },
-                .nvfp4 => unreachable,
             } else b.dotOpts(a_val, b_val, acc, .{
                 .input_precision = .tf32,
                 .max_num_imprecise_acc = 0,
             });
 
             // BLOCK_SIZE_K is `tl.constexpr` → i32 dense splat (stride_ak == 1).
-            const bsk_i32: i32 = @intCast(cfg.block_size_k);
-            const new_a_ptrs = a_ptrs.addPtr(b.splat(bsk_i32, &.{ block_size_m, block_size_k }));
+            const bsk_i32: i32 = @intCast(block_size_ak);
+            const new_a_ptrs = a_ptrs.addPtr(b.splat(bsk_i32, &.{ block_size_m, block_size_ak }));
             const new_b_ptrs = b_ptrs.addPtr(b.splat(@as(i32, @intCast(block_size_bk)), &.{ block_size_bk, block_size_n }));
 
             loop.yield(.{
@@ -512,9 +699,9 @@ pub const FusedMoe = struct {
 
         if (cfg.quant_scheme == .fp8_per_channel or cfg.quant_scheme == .fp8_per_tensor) {
             // These scales are constant along K, so apply them after accumulation.
-            const expert_offset = off_experts.mul(b.load(a.stride_bse_ptr));
+            const expert_offset = off_experts.mul(Dims.value(b, cfg.dims, "stride_bse", a.stride_bse_ptr));
             const offsets = if (cfg.quant_scheme == .fp8_per_channel)
-                expert_offset.add(offs_bn.mul(b.load(a.stride_bsn_ptr)))
+                expert_offset.add(offs_bn.mul(Dims.value(b, cfg.dims, "stride_bsn", a.stride_bsn_ptr)))
             else
                 b.splat(expert_offset, &.{block_size_n});
             const scales = b.loadOpts(a.b_scale_ptr.addPtr(offsets), .{
@@ -523,7 +710,7 @@ pub const FusedMoe = struct {
             }).to(.f32);
             accumulator = accumulator.mul(scales.expandDims(0));
             if (cfg.a_scale_dtype) |dtype| {
-                const offsets_a = offs_token.div(top_k).mul(b.load(a.stride_asm_ptr));
+                const offsets_a = offs_token.div(top_k).mul(Dims.value(b, cfg.dims, "stride_asm", a.stride_asm_ptr));
                 const scales_a = b.loadOpts(a.a_scale_ptr.addPtr(offsets_a), .{
                     .mask = token_mask,
                     .other = b.zeros(&.{block_size_m}, dtype),
@@ -533,8 +720,8 @@ pub const FusedMoe = struct {
         }
 
         if (cfg.b_bias_dtype) |dtype| {
-            const offsets = off_experts.mul(b.load(a.stride_bbe_ptr))
-                .add(offs_bn.mul(b.load(a.stride_bbn_ptr)));
+            const offsets = off_experts.mul(Dims.value(b, cfg.dims, "stride_bbe", a.stride_bbe_ptr))
+                .add(offs_bn.mul(Dims.value(b, cfg.dims, "stride_bbn", a.stride_bbn_ptr)));
             const bias = b.loadOpts(a.b_bias_ptr.addPtr(offsets), .{
                 .mask = offs_bn.lt(n_block),
                 .other = b.zeros(&.{block_size_n}, dtype),
@@ -571,19 +758,36 @@ pub const FusedMoe = struct {
     }
 };
 
-test "FP8 activation quantization emits float and E8M0 scales" {
-    for ([_]zml.Quantization.Scheme{ .mxfp8, .fp8_per_channel, .fp8_per_tensor, .fp8_block128, .fp8_block32 }) |scheme| {
+test "FP8 activation quantization emits native FP8 and MXFP8 byte storage" {
+    const allocator = std.testing.allocator;
+    for ([_]Quantization.Scheme{ .mxfp8, .fp8_per_channel, .fp8_per_tensor, .fp8_block128, .fp8_block32 }) |scheme| {
         for ([_]DType{ .bf16, .f32 }) |input_dtype| {
-            const ir = try PerTokenGroupQuantFp8.Kernel.emit(std.testing.allocator, .{
-                .input_dtype = input_dtype,
-                .output_dtype = .f8e4m3fn,
-                .scale_dtype = if (scheme == .mxfp8) .i8 else .f32,
-                .block = if (scheme == .mxfp8 or scheme == .fp8_block32) 32 else 256,
-                .quant_scheme = scheme,
-            });
-            defer std.testing.allocator.free(ir);
-            if (scheme == .mxfp8) {
-                try std.testing.expect(std.mem.indexOf(u8, ir, "arith.trunci") != null);
+            for ([_]DType{ .f8e4m3fn, .f8e4m3fnuz, .i8 }) |output_dtype| {
+                if (output_dtype == .i8 and scheme != .mxfp8) continue;
+                const ir = try PerTokenGroupQuantFp8.Kernel.emit(allocator, .{
+                    .input_dtype = input_dtype,
+                    .output_dtype = output_dtype,
+                    .scale_dtype = if (scheme == .mxfp8) .i8 else .f32,
+                    .block = switch (scheme) {
+                        .mxfp8, .fp8_block32 => 32,
+                        .fp8_block128 => 128,
+                        else => 256,
+                    },
+                    .quant_scheme = scheme,
+                });
+                defer allocator.free(ir);
+                const pointer_type = switch (output_dtype) {
+                    .f8e4m3fn => "!tt.ptr<f8E4M3FN>",
+                    .f8e4m3fnuz => "!tt.ptr<f8E4M3FNUZ>",
+                    .i8 => "!tt.ptr<i8>",
+                    else => unreachable,
+                };
+                try std.testing.expect(std.mem.indexOf(u8, ir, pointer_type) != null);
+                if (output_dtype == .i8) try std.testing.expect(std.mem.indexOf(u8, ir, "f8E4M3") == null);
+                if (scheme == .mxfp8) {
+                    try std.testing.expect(std.mem.indexOf(u8, ir, "!tt.ptr<i8>") != null);
+                    try std.testing.expect(std.mem.indexOf(u8, ir, "arith.trunci") != null);
+                }
             }
         }
     }
@@ -591,7 +795,7 @@ test "FP8 activation quantization emits float and E8M0 scales" {
 
 test "FusedMoe emits each FP8 and MXFP4 scaling path" {
     const allocator = std.testing.allocator;
-    const schemes = [_]?zml.Quantization.Scheme{ null, .mxfp4, .mxfp8, .fp8_per_tensor, .fp8_per_channel, .fp8_block128, .fp8_block32 };
+    const schemes = [_]?Quantization.Scheme{ null, .mxfp4, .mxfp8, .fp8_per_tensor, .fp8_per_channel, .fp8_block128, .fp8_block32 };
     for (schemes) |scheme| {
         for ([_]DType{ .f8e4m3fn, .f8e4m3fnuz }) |fp8_dtype| {
             if ((scheme == .mxfp4 or scheme == .mxfp8) and fp8_dtype == .f8e4m3fnuz) continue;
@@ -601,6 +805,7 @@ test "FusedMoe emits each FP8 and MXFP4 scaling path" {
                     const ir = try FusedMoe.Kernel.emit(allocator, .{
                         .a_dtype = if (quantize_input) fp8_dtype else .bf16,
                         .b_dtype = if (scheme == .mxfp4) .i8 else if (scheme != null) fp8_dtype else .bf16,
+                        .b_ptr_divisibility = 16,
                         .c_dtype = .bf16,
                         .a_scale_dtype = if (quantize_input) (if (scheme == .mxfp8) .i8 else .f32) else null,
                         .b_scale_dtype = if (scheme == .mxfp4 or scheme == .mxfp8) .i8 else if (scheme != null) .f32 else null,
@@ -614,6 +819,7 @@ test "FusedMoe emits each FP8 and MXFP4 scaling path" {
                         .naive_block_assignment = false,
                         .compute_type = .bf16,
                         .quant_scheme = scheme,
+                        .dequantize_to_bf16 = false,
                     });
                     defer allocator.free(ir);
                     if (scheme == .mxfp4 or scheme == .mxfp8) {
@@ -628,6 +834,41 @@ test "FusedMoe emits each FP8 and MXFP4 scaling path" {
                 }
             }
         }
+    }
+}
+
+test "FusedMoe emits BF16 dot for NVFP4, MXFP4 and MXFP8 operands" {
+    const allocator = std.testing.allocator;
+    const cases: []const struct { scheme: Quantization.Scheme, input_dtype: DType } = &.{
+        .{ .scheme = .nvfp4, .input_dtype = .i8 },
+        .{ .scheme = .mxfp4, .input_dtype = .bf16 },
+        .{ .scheme = .mxfp8, .input_dtype = .bf16 },
+        .{ .scheme = .mxfp8, .input_dtype = .i8 },
+    };
+    for (cases) |case| {
+        const ir = try FusedMoe.Kernel.emit(allocator, .{
+            .a_dtype = case.input_dtype,
+            .b_dtype = .i8,
+            .b_ptr_divisibility = if (case.scheme == .mxfp8) 1 else 16,
+            .c_dtype = .bf16,
+            .a_scale_dtype = if (case.input_dtype == .i8) .i8 else null,
+            .b_scale_dtype = .i8,
+            .b_bias_dtype = null,
+            .routing_weights_dtype = .f32,
+            .block_size_m = 16,
+            .block_size_n = 32,
+            .block_size_k = 64,
+            .group_size_m = 1,
+            .top_k = 2,
+            .naive_block_assignment = false,
+            .compute_type = .bf16,
+            .quant_scheme = case.scheme,
+            .dequantize_to_bf16 = true,
+        });
+        defer allocator.free(ir);
+        try std.testing.expect(std.mem.indexOf(u8, ir, "tt.dot") != null);
+        try std.testing.expect(std.mem.indexOf(u8, ir, "tt.dot_scaled") == null);
+        try std.testing.expect(std.mem.indexOf(u8, ir, "f8") == null);
     }
 }
 
@@ -711,7 +952,8 @@ pub const MoeAlignBlockSize = struct {
                 .mask = mask,
                 .other = b.splat(num_experts, &.{hist_block}),
             });
-            const valid = mask.bitAnd(expert_vals.lt(num_experts));
+            // Negative IDs select no expert.
+            const valid = mask.bitAnd(expert_vals.ge(0)).bitAnd(expert_vals.lt(num_experts));
             const h = b.histogramOpts(expert_vals, padded_num_experts, .{ .mask = valid });
             hist_loop.yield(.{hist_loop.carried[0].add(h)});
         }
@@ -766,7 +1008,8 @@ pub const CountAndSortExpertTokens = struct {
     });
     fn run(b: *Builder, cfg: Cfg) tri.FinishError!void {
         const a = try b.declareArgs(.{
-            .topk_ids_ptr = .{ .ptr = .i32 },
+            // Keep adjacent expert IDs in adjacent lanes so the scatter can reuse the validity mask.
+            .topk_ids_ptr = .{ .ptr_opts = .{ .dtype = .i32, .divisibility = @alignOf(i32) } },
             .sorted_token_ids_ptr = .{ .ptr = .i32 },
             .cumsum_ptr = .{ .ptr = .i32 },
             .out0_ptr = .{ .ptr = .i32 },
@@ -803,7 +1046,8 @@ pub const CountAndSortExpertTokens = struct {
                 .mask = mask,
                 .other = b.splat(num_experts, &.{block}),
             });
-            const valid = mask.bitAnd(expert_vals.lt(num_experts));
+            // Negative IDs select no expert.
+            const valid = mask.bitAnd(expert_vals.ge(0)).bitAnd(expert_vals.lt(num_experts));
 
             // rank = atomic_add(cumsum + expert_vals, 1, mask=valid, sem="relaxed")
             const cumsum_ptrs = a.cumsum_ptr.addPtr(expert_vals);
@@ -883,6 +1127,169 @@ pub fn combineBlock(tokens: i64, hidden: i64) i64 {
 pub fn tiles(tokens: i64, topk: i64, experts: i64, bn: i64) i64 {
     if (tokens == 1) return topk;
     return @min(tokens * topk, @divTrunc(tokens * topk + experts * (bn - 1) + bn - 1, bn));
+}
+
+// =============================================================================
+// nvfp4_quantize_rows
+// =============================================================================
+
+/// NVFP4 quantization of activation rows, as `quantization.quantizeNvfp4Rows`, in one
+/// program per row: the row's power-of-two scale, then the E4M3 scale and the E2M1 values
+/// of every block of 16. Rows of gate and up projections are activated first, and rows
+/// can take a weight, so a projection's GEMM reads what the previous one wrote.
+pub const QuantizeNvfp4Rows = struct {
+    pub const Cfg = struct {
+        /// Values per quantized row.
+        width: i64,
+        input_dtype: DType,
+        /// E4M3FN block scales, optionally stored as I8 bytes.
+        scale_dtype: DType,
+        strategy: Nvfp4QuantizationStrategy,
+        /// Applied to input rows holding the gate values then the up values.
+        activation: ?Activation,
+        /// The dtype of each row's weight, applied after the activation.
+        weight_dtype: ?DType,
+    };
+
+    pub const Kernel = tri.Kernel(Cfg, .{
+        .name = "nvfp4_quantize_rows",
+        .inputs = &.{ "x", "weights" },
+        .outputs = &.{ "values", "scales", "row_scale" },
+        .run = run,
+    });
+
+    pub fn supports(activation: ?Activation) bool {
+        return if (activation) |kind| kind == .capped_swiglu else true;
+    }
+
+    const scale_min_normal = 0x1p-6;
+    const scale_max = 448.0;
+
+    const Candidate = struct { even: Value, odd: Value, scales: Value, err: Value };
+
+    fn run(b: *Builder, c: Cfg) tri.FinishError!void {
+        if (c.scale_dtype != .f8e4m3fn and c.scale_dtype != .i8) return error.InvalidMlir;
+        if (!supports(c.activation)) return error.InvalidMlir;
+        const a = try b.declareArgs(.{
+            .x = .{ .ptr = c.input_dtype },
+            .weights = .{ .ptr = c.weight_dtype orelse .f32 },
+            .values = .{ .ptr = .i8 },
+            .scales = .{ .ptr = c.scale_dtype },
+            .row_scale = .{ .ptr = .f32 },
+        });
+        const pairs = @divExact(c.width, 2);
+        const blocks = @divExact(c.width, 16);
+        // Even and odd values share a byte, so the row is held as two padded halves.
+        const half: i64 = @intCast(std.math.ceilPowerOfTwoAssert(u64, @intCast(pairs)));
+        const row = b.programId(.x);
+        const pair = ar(b, half);
+        const in_row = pair.lt(pairs);
+
+        const weight: ?Value = if (c.weight_dtype != null) b.load(a.weights.addPtr(row)).to(.f32) else null;
+        var parts: [2]Value = undefined;
+        for (&parts, 0..) |*part, parity| {
+            const column = pair.mul(2).add(@as(i64, @intCast(parity)));
+            var value = if (c.activation) |activation| blk: {
+                const offsets = row.mul(2 * c.width).add(column);
+                const gate = ld(b, a.x.addPtr(offsets), in_row, c.input_dtype, 0).to(.f32);
+                const up = ld(b, a.x.addPtr(offsets.add(c.width)), in_row, c.input_dtype, 0).to(.f32);
+                break :blk activate(b, activation, .{ .gate_up = .{ .gate = gate, .up = up } });
+            } else ld(b, a.x.addPtr(row.mul(c.width).add(column)), in_row, c.input_dtype, 0).to(.f32);
+            if (weight) |w| value = value.mul(w);
+            // Rows are rounded to BF16 like the inputs of BF16 GEMMs.
+            part.* = value.to(.bf16).to(.f32);
+        }
+
+        // A power of two keeps the block scales of the divided row in E4M3's normal range.
+        const amax = parts[0].abs().max().maximum(parts[1].abs().max());
+        const raw = amax.mul(1.0 / 1536.0).maximum(std.math.floatMin(f32));
+        const row_scale = raw.bitCast(.i32).add(0x7fffff).bitAnd(@as(i32, @bitCast(@as(u32, 0xff800000)))).bitCast(.f32);
+        b.store(a.row_scale.addPtr(row), row_scale);
+
+        const even = b.reshape(parts[0].div(row_scale), &.{ @divExact(half, 8), 8 });
+        const odd = b.reshape(parts[1].div(row_scale), &.{ @divExact(half, 8), 8 });
+        const six = candidate(b, even, odd, 6);
+        const chosen: Candidate = switch (c.strategy) {
+            .largest_maps_to_six => six,
+            .best_of_four_or_six => blk: {
+                // The finer steps of amax/4 give up the largest value; ties keep amax/6.
+                const four = candidate(b, even, odd, 4);
+                const use_four = four.err.lt(six.err);
+                const use_four_values = use_four.expandDims(1);
+                break :blk .{
+                    .even = b.select(b.broadcastTo(use_four_values, six.even.shape().constSlice()), four.even, six.even),
+                    .odd = b.select(b.broadcastTo(use_four_values, six.odd.shape().constSlice()), four.odd, six.odd),
+                    .scales = b.select(use_four, four.scales, six.scales),
+                    .err = six.err,
+                };
+            },
+        };
+
+        const packed_values = b.reshape(chosen.even.add(chosen.odd.mul(16)), &.{half}).to(.i8);
+        b.storeOpts(a.values.addPtr(row.mul(pairs).add(pair)), packed_values, .{ .mask = in_row });
+        const block = ar(b, @divExact(half, 8));
+        const scales = toFp8(b, chosen.scales, c.scale_dtype);
+        b.storeOpts(a.scales.addPtr(row.mul(blocks).add(block)), scales, .{ .mask = block.lt(blocks) });
+    }
+
+    /// The codes of the blocks whose largest magnitude maps to `value_max`, with their
+    /// E4M3 scales and absolute reconstruction errors.
+    fn candidate(b: *Builder, even: Value, odd: Value, value_max: f32) Candidate {
+        const amax = blockMax(even, value_max).maximum(blockMax(odd, value_max));
+        // E4M3 round-to-nearest, ties-to-even, of a normal value: three mantissa bits.
+        const bits = amax.bitCast(.i32);
+        const tie = b.shrui(bits, b.full(bits.shape().constSlice(), 20, .i32)).bitAnd(1);
+        const scales = bits.add(tie).add(0x7ffff).bitAnd(@as(i32, @bitCast(@as(u32, 0xfff00000)))).bitCast(.f32);
+        const divisor = scales.expandDims(1);
+        const even_codes = e2m1(b, even.div(divisor));
+        const odd_codes = e2m1(b, odd.div(divisor));
+        const even_error = even_codes.value.mul(divisor).sub(even).abs().sumOpts(.{ .axis = 1 });
+        const odd_error = odd_codes.value.mul(divisor).sub(odd).abs().sumOpts(.{ .axis = 1 });
+        return .{ .even = even_codes.code, .odd = odd_codes.code, .scales = scales, .err = even_error.add(odd_error) };
+    }
+
+    fn blockMax(x: Value, value_max: f32) Value {
+        return x.abs().mul(1.0 / value_max).maximum(scale_min_normal).minimum(scale_max).maxOpts(.{ .axis = 1 });
+    }
+
+    /// E2M1 round-to-nearest, ties-to-even, with saturation: the 4-bit code, sign in
+    /// bit 3, and the value it encodes.
+    fn e2m1(b: *Builder, x: Value) struct { code: Value, value: Value } {
+        const shape = x.shape().constSlice();
+        const magnitude = x.abs();
+        var code = b.full(shape, 7, .i32);
+        var value = b.full(shape, 6.0, .f32);
+        const thresholds = [_]f32{ 5, 3.5, 2.5, 1.75, 1.25, 0.75, 0.25 };
+        const values = [_]f32{ 4, 3, 2, 1.5, 1, 0.5, 0 };
+        for (thresholds, values, 0..) |threshold, rounded, i| {
+            // Even codes win midpoint ties.
+            const below = if (i % 2 == 0) magnitude.le(threshold) else magnitude.lt(threshold);
+            code = b.select(below, b.full(shape, @as(i64, @intCast(6 - i)), .i32), code);
+            value = b.select(below, b.full(shape, rounded, .f32), value);
+        }
+        const negative = x.lt(0.0);
+        return .{
+            .code = b.select(negative, code.add(8), code),
+            .value = b.select(negative, b.constant(.f32, 0.0).sub(value), value),
+        };
+    }
+};
+
+test "NVFP4 row quantization emits native E4M3FN or byte scales" {
+    const allocator = std.testing.allocator;
+    for ([_]DType{ .f8e4m3fn, .i8 }) |scale_dtype| {
+        const ir = try QuantizeNvfp4Rows.Kernel.emit(allocator, .{
+            .width = 80,
+            .input_dtype = .bf16,
+            .scale_dtype = scale_dtype,
+            .strategy = .best_of_four_or_six,
+            .activation = null,
+            .weight_dtype = null,
+        });
+        defer allocator.free(ir);
+        try std.testing.expectEqual(scale_dtype == .f8e4m3fn, std.mem.indexOf(u8, ir, "f8E4M3FN") != null);
+        try std.testing.expect(std.mem.indexOf(u8, ir, "!tt.ptr<i8>") != null);
+    }
 }
 
 // =============================================================================
@@ -1026,21 +1433,61 @@ pub const Combine = struct {
         topk: i64,
         expert_offset: i64,
         experts: i64,
-        routing_weight_placement: zml.moe.RoutingWeightPlacement = .before_down,
+        routing_weight_placement: RoutingWeightPlacement = .before_down,
         bn: i64,
+        /// Normalizes each route's row before its after_down routing weight.
+        norm: ?Norm = null,
     };
-    pub const Kernel = tri.Kernel(Cfg, .{ .name = "mxfp4_triton_combine", .inputs = &.{ "d", "ids", "perm", "rw" }, .outputs = &.{"y"}, .run = run });
 
-    fn run(b: *Builder, c: Cfg) tri.FinishError!void {
-        return combineWithBn(b, c);
+    /// y = x * rsqrt(sum(x²) / hidden + eps) * scale in FP32, rounded to BF16.
+    pub const Norm = struct {
+        eps: f32,
+        /// FP32 `scale` input: null for none, {hidden} when shared, {experts, hidden} per local expert.
+        scale: ?enum { shared, per_expert },
+    };
+
+    /// Combine without a norm scale.
+    pub const Kernel = tri.Kernel(Cfg, .{ .name = "mxfp4_triton_combine", .inputs = &.{ "d", "ids", "perm", "rw" }, .outputs = &.{"y"}, .run = run });
+    /// Combine with a norm scale.
+    pub const ScaledKernel = tri.Kernel(Cfg, .{ .name = "mxfp4_triton_combine_scaled", .inputs = &.{ "d", "ids", "perm", "rw", "scale" }, .outputs = &.{"y"}, .run = runScaled });
+
+    /// Columns per program: a norm needs whole rows.
+    pub fn block(c: Cfg) i64 {
+        if (c.norm == null) return combineBlock(c.tokens, c.hidden);
+        // Beyond 16384 columns, the row no longer fits the registers of 8 warps.
+        if (c.hidden > 16384) std.debug.panic("mxfp4_triton_combine: a norm supports at most 16384 hidden columns, got {}", .{c.hidden});
+        return pow2(c.hidden);
     }
 
-    fn combineWithBn(b: *Builder, c: Cfg) tri.FinishError!void {
-        const a = try b.declareArgs(.{ .d = .{ .ptr = .bf16 }, .ids = .{ .ptr = .i32 }, .perm = .{ .ptr = .i32 }, .rw = .{ .ptr = .f32 }, .y = .{ .ptr = .bf16 } });
+    pub fn grid(c: Cfg) [3]i32 {
+        return .{ @intCast(c.tokens), @intCast(@divTrunc(c.hidden + block(c) - 1, block(c))), 1 };
+    }
+
+    pub fn numWarps(c: Cfg) i32 {
+        return if (c.norm != null and block(c) >= 4096) 8 else 4;
+    }
+
+    fn run(b: *Builder, c: Cfg) tri.FinishError!void {
+        if (c.norm) |norm| if (norm.scale != null) @panic("mxfp4_triton_combine: a norm scale requires Combine.ScaledKernel");
+        return combineWithBn(b, c, false);
+    }
+
+    fn runScaled(b: *Builder, c: Cfg) tri.FinishError!void {
+        if (c.norm == null or c.norm.?.scale == null) @panic("mxfp4_triton_combine_scaled: requires a norm scale");
+        return combineWithBn(b, c, true);
+    }
+
+    fn combineWithBn(b: *Builder, c: Cfg, comptime scaled: bool) tri.FinishError!void {
+        if (c.norm != null and c.routing_weight_placement != .after_down) @panic("mxfp4_triton_combine: a norm requires routing weights after the down projection");
+        const a = if (scaled)
+            try b.declareArgs(.{ .d = .{ .ptr = .bf16 }, .ids = .{ .ptr = .i32 }, .perm = .{ .ptr = .i32 }, .rw = .{ .ptr = .f32 }, .scale = .{ .ptr = .f32 }, .y = .{ .ptr = .bf16 } })
+        else
+            try b.declareArgs(.{ .d = .{ .ptr = .bf16 }, .ids = .{ .ptr = .i32 }, .perm = .{ .ptr = .i32 }, .rw = .{ .ptr = .f32 }, .y = .{ .ptr = .bf16 } });
         const t = b.programId(.x);
-        const block = combineBlock(c.tokens, c.hidden);
-        const h = b.programId(.y).mul(block).add(ar(b, block));
-        var acc = b.zeros(&.{block}, .f32);
+        const columns = block(c);
+        const h = b.programId(.y).mul(columns).add(ar(b, columns));
+        const shared_scale = if (scaled and c.norm.?.scale.? == .shared) ld(b, a.scale.addPtr(h), h.lt(c.hidden), .f32, 0) else null;
+        var acc = b.zeros(&.{columns}, .f32);
         for (0..@intCast(c.topk)) |s| {
             const pair = t.mul(c.topk).add(@as(i64, @intCast(s)));
             const row = if (c.tokens == 1) pair.mul(c.bn) else b.load(a.perm.addPtr(pair));
@@ -1049,6 +1496,16 @@ pub const Combine = struct {
                 break :v e.ge(0).bitAnd(e.lt(c.experts));
             } else row.ge(0);
             var value = ld(b, a.d.addPtr(row.mul(c.hidden).add(h)), valid.bitAnd(h.lt(c.hidden)), .bf16, 0).to(.f32);
+            if (c.norm) |norm| {
+                // Masked columns and routes without a local expert load zeros: they add nothing to the sum.
+                value = value.mul(b.rsqrt(value.mul(value).sum().div(@as(f32, @floatFromInt(c.hidden))).add(norm.eps)));
+                if (scaled) value = value.mul(shared_scale orelse per_expert: {
+                    const e = b.load(a.ids.addPtr(pair)).sub(ci(b, c.expert_offset));
+                    break :per_expert ld(b, a.scale.addPtr(e.mul(c.hidden).add(h)), valid.bitAnd(h.lt(c.hidden)), .f32, 0);
+                });
+                // Select dropped routes out: their zero rows normalize to NaN when eps is 0.
+                value = b.select(valid.splatTo(&.{columns}), value.to(.bf16).to(.f32), b.zeros(&.{columns}, .f32));
+            }
             if (c.routing_weight_placement == .after_down) {
                 value = value.mul(ld(b, a.rw.addPtr(pair), valid, .f32, 0));
             }
@@ -1082,6 +1539,85 @@ pub const Down = struct {
     }
 };
 
+/// Activations produced by one gate/up program, from `widthDivisor()` times as many weight rows.
+/// The narrow gated tile produces two complete scale groups.
+pub fn upColumns(activation: Activation, tokens: i64) i64 {
+    return if (activation.widthDivisor() == 2 and tokens <= 8) 64 else 128;
+}
+
+/// What an activation reads per output: gated activations take a gate and an up value.
+pub const Projected = union(enum) {
+    up: Value,
+    gate_up: struct { gate: Value, up: Value },
+};
+
+/// `activation` in FP32, as `Activation.applyActivation` computes it.
+pub fn activate(b: *Builder, activation: Activation, x: Projected) Value {
+    switch (x) {
+        .up => |up| return switch (activation) {
+            .gelu => gelu(b, up),
+            .relu => up.maximum(0.0),
+            .relu2 => relu2: {
+                const r = up.maximum(0.0);
+                break :relu2 r.mul(r);
+            },
+            .silu => silu(b, up),
+            .swiglu, .swiglu_step, .geglu, .geglu_tanh, .capped_swiglu => std.debug.panic("activation {s} reads a gate and an up value", .{@tagName(activation)}),
+        },
+        .gate_up => |projected| {
+            var gate = projected.gate;
+            var up = projected.up;
+            return switch (activation) {
+                .swiglu => |swiglu| {
+                    if (swiglu.scale != null) @panic("Triton MoE kernels do not support swiglu scale");
+                    if (swiglu.limit) |limit| {
+                        gate = gate.minimum(limit);
+                        up = up.minimum(limit).maximum(-limit);
+                    }
+                    if (swiglu.bias) |bias| up = up.add(bias);
+                    return up.mul(silu(b, gate));
+                },
+                .swiglu_step => |step| {
+                    gate = silu(b, gate);
+                    if (step.limit) |limit| {
+                        gate = gate.minimum(limit);
+                        up = up.minimum(limit).maximum(-limit);
+                    }
+                    return gate.mul(up);
+                },
+                .capped_swiglu => |caps| {
+                    const sigmoid = b.constant(.f32, 1.0).div(b.exp(b.constant(.f32, 0.0).sub(gate)).add(1.0));
+                    return softcap(b, gate, caps.gate_cap).mul(sigmoid).mul(softcap(b, up, caps.up_cap));
+                },
+                .geglu, .geglu_tanh => gelu(b, gate).mul(up),
+                .gelu, .relu, .relu2, .silu => std.debug.panic("activation {s} reads a single projection", .{@tagName(activation)}),
+            };
+        },
+    }
+}
+
+/// `x * sigmoid(x)` as `x / (1 + exp(-x))`.
+fn silu(b: *Builder, x: Value) Value {
+    const ex = b.externElementwise(&.{x.mul(-1.0)}, x.shape().constSlice(), .f32, "libdevice", "", "__nv_expf");
+    return b.divRn(x, ex.add(1.0));
+}
+
+/// The tanh approximation, as `Tensor.gelu`.
+fn gelu(b: *Builder, x: Value) Value {
+    const inner = x.add(x.mul(x).mul(x).mul(0.044715)).mul(std.math.sqrt(2.0 / std.math.pi));
+    return tanh(b, inner, 2.0).add(1.0).mul(x).mul(0.5);
+}
+
+/// `cap * tanh(x / cap)`.
+fn softcap(b: *Builder, x: Value, cap: f32) Value {
+    return tanh(b, x, 2.0 / cap).mul(cap);
+}
+
+/// `tanh(x * twice / 2)` over the exponential Triton lowers.
+fn tanh(b: *Builder, x: Value, twice: f32) Value {
+    return b.constant(.f32, 1.0).sub(b.constant(.f32, 2.0).div(b.exp(x.mul(twice)).add(1.0)));
+}
+
 const GemmConfig = struct {
     tokens: i64,
     hidden: i64,
@@ -1089,10 +1625,9 @@ const GemmConfig = struct {
     experts: i64,
     topk: i64,
     expert_offset: i64 = 0,
-    // Swiglu clamping. Set to 0 to disable.
-    swiglu_limit: f32,
+    activation: Activation,
     scale_stride: i64,
-    routing_weight_placement: zml.moe.RoutingWeightPlacement = .before_down,
+    routing_weight_placement: RoutingWeightPlacement = .before_down,
     bn: i64,
     bk: i64,
 };
@@ -1112,9 +1647,9 @@ fn gemm(b: *Builder, c: GemmConfig, comptime projection: Projection) tri.FinishE
     {
         const count = if (c.tokens == 1) ci(b, 1) else b.load(a.sched.addPtr(nt).addPtr(tile));
         const pair = if (c.tokens == 1) b.full(&.{c.bn}, 0, .i32).add(tile) else if (is_up) ld(b, a.map.addPtr(tile.mul(c.bn).add(n)), n.lt(count), .i32, 0) else n;
-        const width: i64 = if (is_up and c.tokens > 8) 256 else 128;
+        const width: i64 = if (is_up) c.activation.widthDivisor() * upColumns(c.activation, c.tokens) else 128;
         const ksize = if (is_up) c.hidden else c.intermediate;
-        const rows = if (is_up) 2 * c.intermediate else c.hidden;
+        const rows = if (is_up) c.activation.widthDivisor() * c.intermediate else c.hidden;
         const m = block.mul(width).add(ar(b, width));
         const k = ar(b, c.bk);
         const ks = ar(b, @divExact(c.bk, 32));
@@ -1151,21 +1686,17 @@ fn gemm(b: *Builder, c: GemmConfig, comptime projection: Projection) tri.FinishE
             break :live_row b.reshape(v, &.{ 1, width }).to(.bf16);
         } else b.permute(loop.results[0], &.{ 1, 0 }).to(.bf16);
         if (is_up) {
-            const columns = @divExact(width, 2);
-            const halves = b.split(b.reshape(acc.to(.f32), &.{ epilogue_n, columns, 2 }));
-            var g = halves[0];
-            var u = halves[1];
-            if (c.swiglu_limit > 0) {
-                g = g.minimum(c.swiglu_limit);
-                u = u.minimum(c.swiglu_limit).maximum(-c.swiglu_limit);
-            }
-            const ex = b.externElementwise(&.{g.mul(-1.0)}, &.{ epilogue_n, columns }, .f32, "libdevice", "", "__nv_expf");
-            var mid = u.mul(b.divRn(g, ex.add(1.0)));
+            const columns = upColumns(c.activation, c.tokens);
+            var mid = activate(b, c.activation, if (c.activation.widthDivisor() == 2) gated: {
+                // Gate and up rows are interleaved pairwise.
+                const halves = b.split(b.reshape(acc.to(.f32), &.{ epilogue_n, columns, 2 }));
+                break :gated .{ .gate_up = .{ .gate = halves[0], .up = halves[1] } };
+            } else .{ .up = acc.to(.f32) });
             if (c.routing_weight_placement == .before_down) {
                 const rw = if (c.tokens == 1) b.load(a.rw.addPtr(tile)) else ld(b, a.rw.addPtr(pair), n.lt(count), .f32, 0).expandDims(1);
                 mid = mid.mul(rw);
             }
-            // Compute scales and quantize directly from the FP32 SwiGLU result.
+            // Compute scales and quantize directly from the FP32 activation.
             const q = quant32(b, mid);
             const col = block.mul(columns).add(ar(b, columns));
             b.store(a.mid.addPtr(tile.mul(c.bn).add(out_n).expandDims(1).mul(c.intermediate).add(col.expandDims(0))), q.q);
