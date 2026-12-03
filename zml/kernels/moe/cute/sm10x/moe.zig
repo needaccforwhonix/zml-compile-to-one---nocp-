@@ -443,11 +443,7 @@ pub fn forwardBf16(input: zml.Tensor, ids: zml.Tensor, weights: zml.Tensor, w1: 
     const direct = isDirect(tokens);
     const per_expert = @divTrunc(tokens * topk, experts);
     const n: i64 = if (direct) 8 else if (per_expert >= 32) 64 else if (per_expert >= 16) 32 else 16;
-    // One route can open each expert's first group. Every additional group
-    // requires n more routes, including the preceding group's padding.
-    const routes = tokens * topk;
-    const capacity = @min(routes, experts + @divTrunc(@max(0, routes - experts), n));
-    const routing = route(tokens, experts, topk, n, direct, ids, capacity);
+    const routing = route(tokens, experts, topk, n, direct, ids);
     const flat_weights = weights.convert(.f32).reshape(.{tokens * topk});
     var cfg: bf16.Config = .{
         .tokens = tokens,

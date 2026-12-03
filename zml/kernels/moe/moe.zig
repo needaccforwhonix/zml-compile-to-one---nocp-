@@ -41,7 +41,7 @@ pub const Backend = enum {
     pub fn auto(platform: *const zml.Platform, scheme: ?Quantization.Scheme, dtype: zml.DataType) !Backend {
         return switch (platform.target) {
             .cuda => b: {
-                const s = scheme orelse break :b .triton;
+                const s = scheme orelse break :b if (dtype == .bf16 and cute.isAvailable(platform)) .cute else .triton;
                 break :b switch (s) {
                     .mxfp4 => if (cute.isAvailable(platform))
                         .cute
